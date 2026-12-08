@@ -140,6 +140,33 @@ pub fn format_chat_prompt_multimodal(
     format_chat_prompt_full(messages, None, None, reasoning_effort, enable_thinking, vision_cfg)
 }
 
+/// Normalize OpenAI / coding-agent `reasoning_effort` values (case-insensitive) to GLM-5.3's native
+/// `chat_template.jinja` levels (`"Low"`, `"High"`, `"Max"`) plus effective `enable_thinking`.
+///
+/// Mapping:
+/// - `"none"` / `"off"` / `"disabled"` / `"false"` / `"0"` -> `("Low", false)` (disables thinking)
+/// - `"minimal"` / `"low"` -> `("Low", enable_thinking)`
+/// - `"medium"` / `"med"` / `"moderate"` / `"high"` -> `("High", enable_thinking)`
+/// - `"xhigh"` / `"extra_high"` / `"max"` / `"maximum"` / `"auto"` / `"default"` / `""` / `None` -> `("Max", enable_thinking)`
+/// - Any other unknown value falls back to `"Max"` (matching `chat_template.jinja` line 2).
+pub fn normalize_reasoning_effort(
+    reasoning_effort: Option<&str>,
+    enable_thinking: bool,
+) -> (&'static str, bool) {
+    let norm = reasoning_effort
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    match norm.as_str() {
+        "none" | "off" | "disabled" | "false" | "0" => ("Low", false),
+        "minimal" | "low" => ("Low", enable_thinking),
+        "medium" | "med" | "moderate" | "high" => ("High", enable_thinking),
+        "xhigh" | "extra_high" | "extra-high" | "max" | "maximum" | "auto" | "default" | "" => {
+            ("Max", enable_thinking)
+        }
+        _ => ("Max", enable_thinking),
+    }
+}
+
 /// Full GLM-5.3-Flash chat template formatter supporting text, images, OpenAI `tools`,
 /// `tool_choice`, assistant `tool_calls` history, and grouped `role == "tool"` observations.
 pub fn format_chat_prompt_full(
@@ -150,12 +177,7 @@ pub fn format_chat_prompt_full(
     enable_thinking: bool,
     vision_cfg: Option<&VisionConfig>,
 ) -> Result<(String, Vec<PreparedImage>), String> {
-    let effort = match reasoning_effort {
-        Some("low") => "Low",
-        Some("high") => "High",
-        Some("max") | None => "Max",
-        Some(other) => return Err(format!("unsupported reasoning_effort '{}'", other)),
-    };
+    let (effort, effective_thinking) = normalize_reasoning_effort(reasoning_effort, enable_thinking);
 
     let mut out = String::new();
     let mut prepared_images: Vec<PreparedImage> = Vec::new();
@@ -215,7 +237,7 @@ pub fn format_chat_prompt_full(
     while idx < messages.len() {
         let m = &messages[idx];
         match m.role.as_str() {
-            "system" => {
+            "system" | "developer" => {
                 let text = extract_content_multimodal(&m.content, vision_cfg, &mut prepared_images)?;
                 out.push_str("<|system|>");
                 out.push_str(&text);
@@ -259,10 +281,12 @@ pub fn format_chat_prompt_full(
                 }
                 idx += 1;
             }
-            "tool" => {
+            "tool" | "function" => {
                 // Group consecutive `tool` messages under ONE `<|observation|>` (exact chat_template.jinja!)
                 let block_start = idx;
-                while idx < messages.len() && messages[idx].role == "tool" {
+                while idx < messages.len()
+                    && (messages[idx].role == "tool" || messages[idx].role == "function")
+                {
                     idx += 1;
                 }
                 let block_end = idx;
@@ -316,7 +340,7 @@ pub fn format_chat_prompt_full(
     }
 
     out.push_str("<|assistant|>");
-    if enable_thinking {
+    if effective_thinking {
         out.push_str("<think>");
     } else {
         out.push_str("<think></think>");
@@ -839,5 +863,41 @@ mod tests {
         assert_eq!(s_calls[0].name, "grep_search");
         assert_eq!(s_calls[0].arguments, calls[0].arguments);
         assert_eq!(s_calls[1].name, "list_dir");
+    }
+
+    #[test]
+    fn test_reasoning_effort_and_developer_role() {
+        assert_eq!(normalize_reasoning_effort(Some("none"), true), ("Low", false));
+        assert_eq!(normalize_reasoning_effort(Some("OFF"), true), ("Low", false));
+        assert_eq!(normalize_reasoning_effort(Some("minimal"), true), ("Low", true));
+        assert_eq!(normalize_reasoning_effort(Some("Low"), true), ("Low", true));
+        assert_eq!(normalize_reasoning_effort(Some("medium"), true), ("High", true));
+        assert_eq!(normalize_reasoning_effort(Some("HIGH"), true), ("High", true));
+        assert_eq!(normalize_reasoning_effort(Some("xhigh"), true), ("Max", true));
+        assert_eq!(normalize_reasoning_effort(Some("max"), true), ("Max", true));
+        assert_eq!(normalize_reasoning_effort(None, true), ("Max", true));
+
+        let msgs = vec![
+            ChatMessage {
+                role: "developer".into(),
+                content: serde_json::json!("Be concise."),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: serde_json::json!("Hi"),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+        ];
+        let (p_med, _) = format_chat_prompt_full(&msgs, None, None, Some("medium"), true, None).unwrap();
+        assert!(p_med.starts_with("[gMASK]<sop><|system|>Reasoning Effort: High<|system|>Be concise.<|user|>Hi<|assistant|><think>"));
+        let (p_none, _) = format_chat_prompt_full(&msgs, None, None, Some("none"), true, None).unwrap();
+        assert!(p_none.starts_with("[gMASK]<sop><|system|>Reasoning Effort: Low<|system|>Be concise.<|user|>Hi<|assistant|><think></think>"));
     }
 }

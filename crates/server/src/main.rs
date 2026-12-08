@@ -11,8 +11,8 @@ use axum::{
 use clap::{Parser, Subcommand};
 use glm5_engine::chat::{
     extract_tool_arg_types, format_chat_prompt, format_chat_prompt_full,
-    format_chat_prompt_multimodal, parse_tool_calls, split_reasoning, ChatMessage, Glm5Tokenizer,
-    StreamEvent, StreamToolParser,
+    format_chat_prompt_multimodal, normalize_reasoning_effort, parse_tool_calls, split_reasoning,
+    ChatMessage, Glm5Tokenizer, StreamEvent, StreamToolParser,
 };
 use glm5_engine::dflash2::DFlash2Cache;
 use glm5_engine::gates::run_all_kernel_gates;
@@ -183,6 +183,9 @@ struct ChatCompletionReq {
     #[serde(default)] stream: bool,
     #[serde(default, rename = "stream_options")] _stream_options: Option<serde_json::Value>,
     #[serde(default)] reasoning_effort: Option<String>,
+    #[serde(default)] reasoning: Option<serde_json::Value>,
+    #[serde(default)] chat_template_kwargs: Option<serde_json::Value>,
+    #[serde(default)] thinking: Option<serde_json::Value>,
     #[serde(default = "default_true")] enable_thinking: bool,
     #[serde(default)] mtp: Option<serde_json::Value>,
 }
@@ -369,12 +372,64 @@ async fn chat_completions_handler(State(st): State<ServerState>, Json(req): Json
     let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false)
         && req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
     let arg_types = extract_tool_arg_types(req.tools.as_deref());
+
+    // Resolve reasoning_effort from top-level `reasoning_effort`, nested `reasoning.effort`, or `chat_template_kwargs.reasoning_effort`
+    let raw_effort: Option<String> = req
+        .reasoning_effort
+        .clone()
+        .or_else(|| {
+            req.reasoning
+                .as_ref()
+                .and_then(|r| r.get("effort"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .or_else(|| {
+            req.chat_template_kwargs
+                .as_ref()
+                .and_then(|k| k.get("reasoning_effort"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        });
+
+    // Resolve enable_thinking from `enable_thinking`, `chat_template_kwargs.enable_thinking`, `reasoning.enabled`, `thinking.type`
+    let mut req_thinking = req.enable_thinking;
+    if let Some(b) = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|k| k.get("enable_thinking"))
+        .and_then(|v| v.as_bool())
+    {
+        req_thinking = b;
+    }
+    if let Some(b) = req
+        .reasoning
+        .as_ref()
+        .and_then(|r| r.get("enabled"))
+        .and_then(|v| v.as_bool())
+    {
+        req_thinking = b;
+    }
+    if let Some(t) = req
+        .thinking
+        .as_ref()
+        .and_then(|t| t.get("type"))
+        .and_then(|v| v.as_str())
+    {
+        if t.eq_ignore_ascii_case("disabled") || t.eq_ignore_ascii_case("off") {
+            req_thinking = false;
+        } else if t.eq_ignore_ascii_case("enabled") {
+            req_thinking = true;
+        }
+    }
+    let (_, effective_thinking) = normalize_reasoning_effort(raw_effort.as_deref(), req_thinking);
+
     let (prompt_str, prepared_images) = match format_chat_prompt_full(
         &req.messages,
         req.tools.as_deref(),
         req.tool_choice.as_ref(),
-        req.reasoning_effort.as_deref(),
-        req.enable_thinking,
+        raw_effort.as_deref(),
+        effective_thinking,
         st.pipeline.vision_cfg.as_ref(),
     ) {
         Ok(p) => p,
@@ -395,7 +450,7 @@ async fn chat_completions_handler(State(st): State<ServerState>, Json(req): Json
     let model_name = req.model.unwrap_or_else(|| st.served_model_name.clone());
     let req_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = unix_ts();
-    let (temp, top_p, started_think) = (req.temperature, req.top_p, req.enable_thinking);
+    let (temp, top_p, started_think) = (req.temperature, req.top_p, effective_thinking);
     let want_dflash = temp <= 1e-5;
 
     if !req.stream {
