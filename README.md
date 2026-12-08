@@ -51,7 +51,7 @@ Measured with the identical OpenAI SSE suite ([tools/compare_engines.py](tools/c
 ## Quick Install & Model Download
 
 ```bash
-git clone <your-repo-url> glm53f-sm80
+git clone https://github.com/Chleba/glm5.3-flash-sm80 glm53f-sm80
 cd glm53f-sm80
 ./install.sh
 ```

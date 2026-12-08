@@ -1,1 +1,18 @@
-./target
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# CUDA compiled objects & static archives
+cuda/*.o
+cuda/*.a
+cuda/*.cubin
+
+# Compiled helper binaries
+tools/gpu_probe
+tools/profile_ops
+
+# Runtime logs & temporary files
+evidence/*.log
+*.log
+*.tmp
+.DS_Store
