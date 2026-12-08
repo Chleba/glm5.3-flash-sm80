@@ -1,0 +1,32 @@
+{
+  "schema_version": "0.2",
+  "captured_utc": "2026-12-08T11:36:00Z",
+  "runbook_path": "/home/chleba/glm53f-sm80/GLM-5.3-Flash-SM80-RUNBOOK.md",
+  "operator_scope_revision": {
+    "approved_target": "local_w4a16_checkpoint",
+    "reason": "Root filesystem has 25 GB free (pinned FP8 is 328.3 GB) and CMP 170HX cards have PCIe Gen2 x4 (~0.85 GB/s H2D); local W4A16 text-only checkpoint (162.80 GiB) runs 100% HBM-resident across 4x64 GiB GPUs."
+  },
+  "active_target_checkpoint": {
+    "path": "/home/chleba/models/GLM-5.3-Flash-W4A16-MTP",
+    "architectures": ["Glm5NextForConditionalGeneration"],
+    "quant_method": "compressed-tensors",
+    "quant_format": "pack-quantized (INT4 symmetric group_size=128, offset-binary q=nibble-8, routed MoE experts only; dense/attn/shared/mHC/head BF16 + f32patch)",
+    "text_only_loaded_bytes": 174802425080,
+    "ignored_visual_and_mtp_bytes": 15992439424,
+    "gpu_splits": [[0, 13], [13, 24], [24, 35], [35, 45]]
+  },
+  "pinned_fp8_runbook_artifact": {
+    "repo_id": "zai-org/GLM-5.3-Flash",
+    "commit": "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
+    "status": "NOT_FETCHED (superseded by operator selection of local W4A16 checkpoint)"
+  },
+  "toolchain": {
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "nvcc": "release 13.2, V13.2.86 (-arch=sm_80 native cubin verified via cuobjdump)",
+    "cuobjdump": "release 13.2, V13.2.86",
+    "gcc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+    "nvidia_driver_kmd": "615.71.09",
+    "cuda_umd": "13.4"
+  }
+}

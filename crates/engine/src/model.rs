@@ -1,0 +1,2181 @@
+use crate::config::{RootConfig, TextConfig};
+use crate::dflash2::{DFlash2Cache, DFlash2Model};
+use crate::safetensors::ModelShards;
+use crate::vision::VisionEncoder;
+use glm5_kernels::{
+    capture_graph, check, copy_between_devices, device_count, mem_get_info, set_device, set_stream,
+    sync_device, CublasHandle, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf,
+};
+use glm5_profiler::{DeviceMemoryLedger, Phase, Profiler, ProfilerLevel};
+use rand::Rng;
+use std::ffi::c_void;
+use std::path::Path;
+use std::time::Instant;
+
+// Optimal 13/11/11/10 partition (Stage 0 has 3 Dense + 10 MoE; Stage 3 has 10 MoE + lm_head + DFlash2 -> +3.8 GiB KV & balanced concurrency!)
+pub const DEFAULT_SPLITS_4GPU: [(usize, usize); 4] = [(0, 13), (13, 24), (24, 35), (35, 45)];
+pub const MAX_SPEC_BLOCK: usize = 8;
+
+/// Side-stream overlap handle for running MoE shared expert concurrently with routed experts (CUDA-Graph compatible!).
+pub struct SideOverlap<'a> {
+    pub main_stream: &'a CudaStream,
+    pub side_stream: &'a CudaStream,
+    pub side_cublas: &'a CublasHandle,
+    pub ev_fork: &'a CudaEvent,
+    pub ev_join: &'a CudaEvent,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BatchSlice {
+    pub slot_id: usize,
+    pub s: usize,
+}
+
+pub struct MhcWeights {
+    pub fn_w: DeviceBuf,
+    pub base: DeviceBuf,
+    pub scale: DeviceBuf,
+}
+
+pub struct KdaWeights {
+    pub qkv_proj: DeviceBuf, // Fused [3*qkv, hidden] BF16
+    pub q_conv1d: DeviceBuf,
+    pub k_conv1d: DeviceBuf,
+    pub v_conv1d: DeviceBuf,
+    pub fgb_proj: DeviceBuf, // Fused [hd + hd + h, hidden] BF16 (f_a + g_a + b)
+    pub f_b_proj: DeviceBuf,
+    pub dt_bias: DeviceBuf,
+    pub a_log: DeviceBuf,
+    pub g_b_proj: DeviceBuf,
+    pub o_norm: DeviceBuf,
+    pub o_proj: DeviceBuf,
+}
+
+pub struct DsaWeights {
+    pub in_proj: DeviceBuf,      // Fused [q_rank + kv_rank + id + id + ih, hidden] BF16
+    pub qb_idxq_proj: DeviceBuf, // Fused [H*qk_dim + ih*id, q_rank] BF16 (q_b + idx_wq_b)
+    pub q_a_layernorm: DeviceBuf,
+    pub kv_a_layernorm: DeviceBuf,
+    pub kv_b_proj: DeviceBuf,
+    pub o_proj: DeviceBuf,
+    pub idx_k_norm_w: DeviceBuf,
+    pub idx_k_norm_b: DeviceBuf,
+    pub idx_compress_ape: DeviceBuf,
+}
+
+pub enum AttnWeights {
+    Kda(KdaWeights),
+    Dsa(DsaWeights),
+}
+
+pub struct DenseMlpWeights {
+    pub gate_up_proj: DeviceBuf, // Fused [2*inter, hidden] BF16
+    pub down_proj: DeviceBuf,
+}
+
+pub struct W4ExpertWeights {
+    pub gate_packed: DeviceBuf,
+    pub gate_scale: DeviceBuf,
+    pub up_packed: DeviceBuf,
+    pub up_scale: DeviceBuf,
+    pub down_packed: DeviceBuf,
+    pub down_scale: DeviceBuf,
+}
+
+impl W4ExpertWeights {
+    pub fn byte_size(&self) -> u64 {
+        (self.gate_packed.bytes
+            + self.gate_scale.bytes
+            + self.up_packed.bytes
+            + self.up_scale.bytes
+            + self.down_packed.bytes
+            + self.down_scale.bytes) as u64
+    }
+}
+
+pub struct MoeWeights {
+    pub router_weight: DeviceBuf,
+    pub router_bias: DeviceBuf,
+    pub shared: DenseMlpWeights,
+    pub experts: Vec<W4ExpertWeights>,
+    // Device pointer tables [288] for ZERO-SYNC GPU-driven all-8-experts W4A16 dispatch!
+    pub d_gate_p_ptrs: DeviceBuf,
+    pub d_gate_s_ptrs: DeviceBuf,
+    pub d_up_p_ptrs: DeviceBuf,
+    pub d_up_s_ptrs: DeviceBuf,
+    pub d_down_p_ptrs: DeviceBuf,
+    pub d_down_s_ptrs: DeviceBuf,
+    pub single_expert_bytes: u64,
+}
+
+pub enum MlpWeights {
+    Dense(DenseMlpWeights),
+    Moe(MoeWeights),
+}
+
+pub struct LayerWeights {
+    pub layer_idx: usize,
+    pub dev: i32,
+    pub attn_hc: MhcWeights,
+    pub ffn_hc: MhcWeights,
+    pub input_layernorm: DeviceBuf,
+    pub post_attention_layernorm: DeviceBuf,
+    pub attn: AttnWeights,
+    pub mlp: MlpWeights,
+    pub fixed_bytes: u64,
+    pub expert_bytes: u64,
+}
+
+fn load_bf16_buf(shards: &ModelShards, dev: i32, name: &str) -> Result<DeviceBuf, String> {
+    let (raw, meta) = shards.get_bytes(name)?;
+    if meta.dtype == "BF16" {
+        DeviceBuf::from_bytes(dev, raw)
+    } else {
+        let (bytes, _) = shards.load_as_bf16_bytes(name)?;
+        DeviceBuf::from_bytes(dev, &bytes)
+    }
+}
+
+fn load_bf16_concat(shards: &ModelShards, dev: i32, names: &[String]) -> Result<DeviceBuf, String> {
+    let mut owned: Vec<Vec<u8>> = Vec::new();
+    let mut parts: Vec<(&[u8], Option<usize>)> = Vec::with_capacity(names.len());
+    let mut total = 0usize;
+    for name in names {
+        let (raw, meta) = shards.get_bytes(name)?;
+        if meta.dtype == "BF16" {
+            total += raw.len();
+            parts.push((raw, None));
+        } else {
+            let (bytes, _) = shards.load_as_bf16_bytes(name)?;
+            total += bytes.len();
+            let idx = owned.len();
+            owned.push(bytes);
+            parts.push((&[], Some(idx)));
+        }
+    }
+    let buf = DeviceBuf::alloc(dev, total)?;
+    let mut off = 0usize;
+    for (raw, owned_idx) in parts {
+        let slice = match owned_idx {
+            Some(i) => owned[i].as_slice(),
+            None => raw,
+        };
+        unsafe {
+            let dst = (buf.as_mut_ptr() as *mut u8).add(off) as *mut c_void;
+            check(glm5_kernels::glm5_memcpy_h2d(dst, slice.as_ptr() as *const c_void, slice.len()), "concat_bf16_h2d")?;
+        }
+        off += slice.len();
+    }
+    Ok(buf)
+}
+
+fn load_f32_buf(shards: &ModelShards, dev: i32, name: &str) -> Result<DeviceBuf, String> {
+    let (vals, _) = shards.load_as_f32(name)?;
+    let bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4) };
+    DeviceBuf::from_bytes(dev, bytes)
+}
+
+fn load_marlin_w4(
+    shards: &ModelShards,
+    dev: i32,
+    name_p: &str,
+    name_s: &str,
+    n: usize,
+    k: usize,
+    tmp_p: &DeviceBuf,
+    tmp_s: &DeviceBuf,
+) -> Result<(DeviceBuf, DeviceBuf), String> {
+    let (raw_p, _) = shards.get_bytes(name_p)?;
+    let (raw_s, meta_s) = shards.get_bytes(name_s)?;
+    tmp_p.copy_from_host(raw_p)?;
+    if meta_s.dtype == "BF16" {
+        tmp_s.copy_from_host(raw_s)?;
+    } else {
+        let (bf16_s, _) = shards.load_as_bf16_bytes(name_s)?;
+        tmp_s.copy_from_host(&bf16_s)?;
+    }
+    let w_out = DeviceBuf::alloc(dev, raw_p.len())?;
+    let s_out = DeviceBuf::alloc(dev, n * (k / 128) * 2)?;
+    check(
+        unsafe {
+            glm5_kernels::glm5_repack_w4a16_marlin(
+                tmp_p.as_i32_ptr(),
+                tmp_s.as_ptr(),
+                w_out.as_mut_ptr(),
+                s_out.as_mut_ptr(),
+                n as i32,
+                k as i32,
+            )
+        },
+        "repack_w4a16_marlin",
+    )?;
+    Ok((w_out, s_out))
+}
+
+impl LayerWeights {
+    pub fn load(shards: &ModelShards, tc: &TextConfig, layer_idx: usize, dev: i32) -> Result<Self, String> {
+        set_device(dev)?;
+        let lp = format!("model.language_model.layers.{}", layer_idx);
+
+        let attn_hc = MhcWeights {
+            fn_w: load_bf16_buf(shards, dev, &format!("{}.hc_attn_fn", lp))?,
+            base: load_f32_buf(shards, dev, &format!("{}.hc_attn_base", lp))?,
+            scale: load_f32_buf(shards, dev, &format!("{}.hc_attn_scale", lp))?,
+        };
+        let ffn_hc = MhcWeights {
+            fn_w: load_bf16_buf(shards, dev, &format!("{}.hc_ffn_fn", lp))?,
+            base: load_f32_buf(shards, dev, &format!("{}.hc_ffn_base", lp))?,
+            scale: load_f32_buf(shards, dev, &format!("{}.hc_ffn_scale", lp))?,
+        };
+        let input_layernorm = load_bf16_buf(shards, dev, &format!("{}.input_layernorm.weight", lp))?;
+        let post_attention_layernorm =
+            load_bf16_buf(shards, dev, &format!("{}.post_attention_layernorm.weight", lp))?;
+
+        let mut fixed_bytes = (attn_hc.fn_w.bytes
+            + attn_hc.base.bytes
+            + attn_hc.scale.bytes
+            + ffn_hc.fn_w.bytes
+            + ffn_hc.base.bytes
+            + ffn_hc.scale.bytes
+            + input_layernorm.bytes
+            + post_attention_layernorm.bytes) as u64;
+
+        let ap = format!("{}.self_attn", lp);
+        let attn = if tc.layer_types[layer_idx] == "linear_attention" {
+            let kda = KdaWeights {
+                qkv_proj: load_bf16_concat(shards, dev, &[
+                    format!("{}.q_proj.weight", ap),
+                    format!("{}.k_proj.weight", ap),
+                    format!("{}.v_proj.weight", ap),
+                ])?,
+                q_conv1d: load_bf16_buf(shards, dev, &format!("{}.q_conv1d.weight", ap))?,
+                k_conv1d: load_bf16_buf(shards, dev, &format!("{}.k_conv1d.weight", ap))?,
+                v_conv1d: load_bf16_buf(shards, dev, &format!("{}.v_conv1d.weight", ap))?,
+                fgb_proj: load_bf16_concat(shards, dev, &[
+                    format!("{}.f_a_proj.weight", ap),
+                    format!("{}.g_a_proj.weight", ap),
+                    format!("{}.b_proj.weight", ap),
+                ])?,
+                f_b_proj: load_bf16_buf(shards, dev, &format!("{}.f_b_proj.weight", ap))?,
+                dt_bias: load_f32_buf(shards, dev, &format!("{}.dt_bias", ap))?,
+                a_log: load_f32_buf(shards, dev, &format!("{}.A_log", ap))?,
+                g_b_proj: load_bf16_buf(shards, dev, &format!("{}.g_b_proj.weight", ap))?,
+                o_norm: load_bf16_buf(shards, dev, &format!("{}.o_norm.weight", ap))?,
+                o_proj: load_bf16_buf(shards, dev, &format!("{}.o_proj.weight", ap))?,
+            };
+            fixed_bytes += (kda.qkv_proj.bytes + kda.q_conv1d.bytes + kda.k_conv1d.bytes + kda.v_conv1d.bytes
+                + kda.fgb_proj.bytes + kda.f_b_proj.bytes + kda.dt_bias.bytes + kda.a_log.bytes
+                + kda.g_b_proj.bytes + kda.o_norm.bytes + kda.o_proj.bytes) as u64;
+            AttnWeights::Kda(kda)
+        } else {
+            let dsa = DsaWeights {
+                in_proj: load_bf16_concat(shards, dev, &[
+                    format!("{}.q_a_proj.weight", ap),
+                    format!("{}.kv_a_proj_with_mqa.weight", ap),
+                    format!("{}.indexer.wk.weight", ap),
+                    format!("{}.indexer.index_kpool_compress_gate", ap),
+                    format!("{}.indexer.weights_proj.weight", ap),
+                ])?,
+                qb_idxq_proj: load_bf16_concat(shards, dev, &[
+                    format!("{}.q_b_proj.weight", ap),
+                    format!("{}.indexer.wq_b.weight", ap),
+                ])?,
+                q_a_layernorm: load_bf16_buf(shards, dev, &format!("{}.q_a_layernorm.weight", ap))?,
+                kv_a_layernorm: load_bf16_buf(shards, dev, &format!("{}.kv_a_layernorm.weight", ap))?,
+                kv_b_proj: load_bf16_buf(shards, dev, &format!("{}.kv_b_proj.weight", ap))?,
+                o_proj: load_bf16_buf(shards, dev, &format!("{}.o_proj.weight", ap))?,
+                idx_k_norm_w: load_bf16_buf(shards, dev, &format!("{}.indexer.k_norm.weight", ap))?,
+                idx_k_norm_b: load_bf16_buf(shards, dev, &format!("{}.indexer.k_norm.bias", ap))?,
+                idx_compress_ape: load_bf16_buf(shards, dev, &format!("{}.indexer.index_kpool_compress_ape", ap))?,
+            };
+            fixed_bytes += (dsa.in_proj.bytes + dsa.qb_idxq_proj.bytes
+                + dsa.q_a_layernorm.bytes + dsa.kv_a_layernorm.bytes + dsa.kv_b_proj.bytes
+                + dsa.o_proj.bytes + dsa.idx_k_norm_w.bytes + dsa.idx_k_norm_b.bytes
+                + dsa.idx_compress_ape.bytes) as u64;
+            AttnWeights::Dsa(dsa)
+        };
+
+        let mp = format!("{}.mlp", lp);
+        let mut expert_bytes = 0u64;
+        let mlp = if tc.mlp_layer_types[layer_idx] == "dense" {
+            let d = DenseMlpWeights {
+                gate_up_proj: load_bf16_concat(shards, dev, &[
+                    format!("{}.gate_proj.weight", mp),
+                    format!("{}.up_proj.weight", mp),
+                ])?,
+                down_proj: load_bf16_buf(shards, dev, &format!("{}.down_proj.weight", mp))?,
+            };
+            fixed_bytes += (d.gate_up_proj.bytes + d.down_proj.bytes) as u64;
+            MlpWeights::Dense(d)
+        } else {
+            let router_weight = load_bf16_buf(shards, dev, &format!("{}.gate.weight", mp))?;
+            let router_bias = load_f32_buf(shards, dev, &format!("{}.gate.e_score_correction_bias", mp))?;
+            let sp = format!("{}.shared_experts", mp);
+            let shared = DenseMlpWeights {
+                gate_up_proj: load_bf16_concat(shards, dev, &[
+                    format!("{}.gate_proj.weight", sp),
+                    format!("{}.up_proj.weight", sp),
+                ])?,
+                down_proj: load_bf16_buf(shards, dev, &format!("{}.down_proj.weight", sp))?,
+            };
+            fixed_bytes += (router_weight.bytes + router_bias.bytes
+                + shared.gate_up_proj.bytes + shared.down_proj.bytes) as u64;
+
+            let mut experts = Vec::with_capacity(tc.n_routed_experts);
+            let mut gp_ptrs = Vec::with_capacity(tc.n_routed_experts);
+            let mut gs_ptrs = Vec::with_capacity(tc.n_routed_experts);
+            let mut up_ptrs = Vec::with_capacity(tc.n_routed_experts);
+            let mut us_ptrs = Vec::with_capacity(tc.n_routed_experts);
+            let mut dp_ptrs = Vec::with_capacity(tc.n_routed_experts);
+            let mut ds_ptrs = Vec::with_capacity(tc.n_routed_experts);
+
+            let max_p_bytes = (tc.hidden_size * tc.moe_intermediate_size) / 2;
+            let max_s_bytes = (tc.hidden_size.max(tc.moe_intermediate_size)) * (tc.hidden_size.max(tc.moe_intermediate_size) / 128) * 2;
+            let tmp_p = DeviceBuf::alloc(dev, max_p_bytes)?;
+            let tmp_s = DeviceBuf::alloc(dev, max_s_bytes)?;
+
+            for e in 0..tc.n_routed_experts {
+                let ep = format!("{}.experts.{}", mp, e);
+                let (gate_packed, gate_scale) = load_marlin_w4(
+                    shards, dev,
+                    &format!("{}.gate_proj.weight_packed", ep),
+                    &format!("{}.gate_proj.weight_scale", ep),
+                    tc.moe_intermediate_size, tc.hidden_size, &tmp_p, &tmp_s,
+                )?;
+                let (up_packed, up_scale) = load_marlin_w4(
+                    shards, dev,
+                    &format!("{}.up_proj.weight_packed", ep),
+                    &format!("{}.up_proj.weight_scale", ep),
+                    tc.moe_intermediate_size, tc.hidden_size, &tmp_p, &tmp_s,
+                )?;
+                let (down_packed, down_scale) = load_marlin_w4(
+                    shards, dev,
+                    &format!("{}.down_proj.weight_packed", ep),
+                    &format!("{}.down_proj.weight_scale", ep),
+                    tc.hidden_size, tc.moe_intermediate_size, &tmp_p, &tmp_s,
+                )?;
+                let ew = W4ExpertWeights {
+                    gate_packed, gate_scale, up_packed, up_scale, down_packed, down_scale,
+                };
+                gp_ptrs.push(ew.gate_packed.as_ptr());
+                gs_ptrs.push(ew.gate_scale.as_ptr());
+                up_ptrs.push(ew.up_packed.as_ptr());
+                us_ptrs.push(ew.up_scale.as_ptr());
+                dp_ptrs.push(ew.down_packed.as_ptr());
+                ds_ptrs.push(ew.down_scale.as_ptr());
+                expert_bytes += ew.byte_size();
+                experts.push(ew);
+            }
+            sync_device()?;
+            let single_expert_bytes = experts.first().map(|e| e.byte_size()).unwrap_or(0);
+            let d_gate_p_ptrs = DeviceBuf::from_ptrs(dev, &gp_ptrs)?;
+            let d_gate_s_ptrs = DeviceBuf::from_ptrs(dev, &gs_ptrs)?;
+            let d_up_p_ptrs = DeviceBuf::from_ptrs(dev, &up_ptrs)?;
+            let d_up_s_ptrs = DeviceBuf::from_ptrs(dev, &us_ptrs)?;
+            let d_down_p_ptrs = DeviceBuf::from_ptrs(dev, &dp_ptrs)?;
+            let d_down_s_ptrs = DeviceBuf::from_ptrs(dev, &ds_ptrs)?;
+
+            MlpWeights::Moe(MoeWeights {
+                router_weight,
+                router_bias,
+                shared,
+                experts,
+                d_gate_p_ptrs,
+                d_gate_s_ptrs,
+                d_up_p_ptrs,
+                d_up_s_ptrs,
+                d_down_p_ptrs,
+                d_down_s_ptrs,
+                single_expert_bytes,
+            })
+        };
+
+        Ok(Self {
+            layer_idx,
+            dev,
+            attn_hc,
+            ffn_hc,
+            input_layernorm,
+            post_attention_layernorm,
+            attn,
+            mlp,
+            fixed_bytes,
+            expert_bytes,
+        })
+    }
+}
+
+pub struct DeviceScratch {
+    pub dev: i32,
+    pub max_tokens: usize,
+    pub streams_a: DeviceBuf,
+    pub streams_b: DeviceBuf,
+    pub aux_slots: Vec<DeviceBuf>, // [2][T, 4096] BF16 for on-device DFlash2 aux taps inside CUDA Graphs
+    pub d_step_params: DeviceBuf,  // [2] I32: [past_len, pending_accept]
+    pub mhc_flat_f32: DeviceBuf,
+    pub mhc_mix_f32: DeviceBuf,
+    pub mhc_post_f32: DeviceBuf,
+    pub mhc_comb_f32: DeviceBuf,
+    pub collapsed: DeviceBuf,
+    pub normed: DeviceBuf,
+    pub sublayer_out: DeviceBuf,
+    pub qkv_fused: DeviceBuf, // [T, 3*qkv] BF16
+    pub qkv_a: DeviceBuf,
+    pub qkv_b: DeviceBuf,
+    pub qkv_c: DeviceBuf,
+    pub qkv_d: DeviceBuf,
+    pub qkv_e: DeviceBuf,
+    pub qkv_f: DeviceBuf,
+    pub fgb_fused: DeviceBuf, // [T, 2*hd + h] BF16
+    pub f_mid: DeviceBuf,
+    pub g_mid: DeviceBuf,
+    pub b_raw: DeviceBuf,
+    pub g_f32: DeviceBuf,
+    pub beta_f32: DeviceBuf,
+    pub dsa_in_fused: DeviceBuf, // [T, q_rank + kv_rank + 2*id + ih] BF16
+    pub dsa_qb_idxq: DeviceBuf,  // [T, H*qk_dim + ih*id] BF16
+    pub q_resid: DeviceBuf,
+    pub q_b: DeviceBuf,
+    pub kv_a_norm: DeviceBuf,
+    pub q_abs: DeviceBuf,
+    pub latent_out: DeviceBuf,
+    pub dsa_attn_out: DeviceBuf,
+    pub idx_q: DeviceBuf,
+    pub idx_k: DeviceBuf,
+    pub idx_gate: DeviceBuf,
+    pub idx_w: DeviceBuf,
+    pub topk_idx_dsa: DeviceBuf,
+    pub mlp_gate_up: DeviceBuf, // [T, 2*inter] BF16
+    pub mlp_inter: DeviceBuf,
+    pub moe_x_f16: DeviceBuf,      // [8, 4096] FP16 for Marlin mma.sync MoE
+    pub moe_dedup_i32: DeviceBuf,  // [1153] I32
+    pub moe_dedup_w: DeviceBuf,    // [512] F32
+    pub moe_inter_f16: DeviceBuf,  // [64, 8, 2048] FP16 (2 MiB)
+    pub moe_partials_f32: DeviceBuf, // [8, 8, 4096] F32 (1 MiB, deterministic MoE reduction)
+    pub router_logits: DeviceBuf,
+    pub moe_topk_idx: DeviceBuf,
+    pub moe_topk_w: DeviceBuf,
+    pub moe_acc_f32: DeviceBuf,
+    pub total_bytes: u64,
+}
+
+impl DeviceScratch {
+    pub fn new(dev: i32, max_tokens: usize, tc: &TextConfig) -> Result<Self, String> {
+        set_device(dev)?;
+        let t = max_tokens;
+        let d = tc.hidden_size;
+        let h = tc.hc_mult;
+        let qkv = tc.linear_num_heads * tc.linear_head_dim;
+        let dsa_h = tc.num_attention_heads;
+        let kv_r = tc.kv_lora_rank;
+        let dsa_topk_w = tc.index_topk + tc.index_kpool - 1;
+
+        let streams_a = DeviceBuf::alloc(dev, t * h * d * 2)?;
+        let streams_b = DeviceBuf::alloc(dev, t * h * d * 2)?;
+        let aux_slots = vec![DeviceBuf::alloc(dev, t * d * 2)?, DeviceBuf::alloc(dev, t * d * 2)?];
+        let d_step_params = DeviceBuf::alloc_zeroed(dev, 16 * 4)?;
+        let mhc_flat_f32 = DeviceBuf::alloc(dev, t * h * d * 4)?;
+        let mhc_mix_f32 = DeviceBuf::alloc(dev, t * (2 + h) * h * 4)?;
+        let mhc_post_f32 = DeviceBuf::alloc(dev, t * h * 4)?;
+        let mhc_comb_f32 = DeviceBuf::alloc(dev, t * h * h * 4)?;
+        let collapsed = DeviceBuf::alloc(dev, t * d * 2)?;
+        let normed = DeviceBuf::alloc(dev, t * d * 2)?;
+        let sublayer_out = DeviceBuf::alloc(dev, t * d * 2)?;
+
+        let qkv_fused = DeviceBuf::alloc(dev, t * 3 * qkv * 2)?;
+        let qkv_a = DeviceBuf::alloc(dev, t * qkv * 2)?;
+        let qkv_b = DeviceBuf::alloc(dev, t * qkv * 2)?;
+        let qkv_c = DeviceBuf::alloc(dev, t * qkv * 2)?;
+        let qkv_d = DeviceBuf::alloc(dev, t * qkv * 2)?;
+        let qkv_e = DeviceBuf::alloc(dev, t * qkv * 2)?;
+        let qkv_f = DeviceBuf::alloc(dev, t * qkv * 2)?;
+        let fgb_fused = DeviceBuf::alloc(dev, t * (2 * tc.linear_head_dim + tc.linear_num_heads) * 2)?;
+        let f_mid = DeviceBuf::alloc(dev, t * tc.linear_head_dim * 2)?;
+        let g_mid = DeviceBuf::alloc(dev, t * tc.linear_head_dim * 2)?;
+        let b_raw = DeviceBuf::alloc(dev, t * tc.linear_num_heads * 2)?;
+        let g_f32 = DeviceBuf::alloc(dev, t * qkv * 4)?;
+        let beta_f32 = DeviceBuf::alloc(dev, t * tc.linear_num_heads * 4)?;
+
+        let dsa_in_dim = tc.q_lora_rank + kv_r + 2 * tc.index_head_dim + tc.index_n_heads;
+        let dsa_qb_idxq_dim = dsa_h * tc.qk_nope_head_dim + tc.index_n_heads * tc.index_head_dim;
+        let dsa_in_fused = DeviceBuf::alloc(dev, t * dsa_in_dim * 2)?;
+        let dsa_qb_idxq = DeviceBuf::alloc(dev, t * dsa_qb_idxq_dim * 2)?;
+        let q_resid = DeviceBuf::alloc(dev, t * tc.q_lora_rank * 2)?;
+        let q_b = DeviceBuf::alloc(dev, t * dsa_h * tc.qk_nope_head_dim * 2)?;
+        let kv_a_norm = DeviceBuf::alloc(dev, t * kv_r * 2)?;
+        let q_abs = DeviceBuf::alloc(dev, t * dsa_h * kv_r * 2)?;
+        let latent_out = DeviceBuf::alloc(dev, t * dsa_h * kv_r * 2)?;
+        let dsa_attn_out = DeviceBuf::alloc(dev, t * dsa_h * tc.v_head_dim * 2)?;
+        let idx_q = DeviceBuf::alloc(dev, t * tc.index_n_heads * tc.index_head_dim * 2)?;
+        let idx_k = DeviceBuf::alloc(dev, t * tc.index_head_dim * 2)?;
+        let idx_gate = DeviceBuf::alloc(dev, t * tc.index_head_dim * 2)?;
+        let idx_w = DeviceBuf::alloc(dev, t * tc.index_n_heads * 2)?;
+        let topk_idx_dsa = DeviceBuf::alloc(dev, t * dsa_topk_w * 4)?;
+
+        let mlp_gate_up = DeviceBuf::alloc(dev, t * 2 * tc.intermediate_size * 2)?;
+        let mlp_inter = DeviceBuf::alloc(dev, t * tc.intermediate_size * 2)?;
+        let max_tiles16 = (t.min(64) * tc.num_experts_per_tok) / 16 + tc.n_routed_experts.max(288);
+        let max_tiles32 = (t * tc.num_experts_per_tok) / 32 + tc.n_routed_experts.max(288);
+        let max_tiles64 = (t * tc.num_experts_per_tok) / 64 + tc.n_routed_experts.max(288);
+        let dedup_i32_len = (1 + 34 * max_tiles16)
+            .max(1 + 66 * max_tiles32)
+            .max(1 + 130 * max_tiles64)
+            .max(1153);
+        let dedup_w_len = (16 * max_tiles16)
+            .max(32 * max_tiles32)
+            .max(64 * max_tiles64)
+            .max(512);
+        let moe_inter_rows = (16 * max_tiles16)
+            .max(32 * max_tiles32)
+            .max(64 * max_tiles64)
+            .max(64 * MAX_SPEC_BLOCK);
+        let moe_x_f16 = DeviceBuf::alloc(dev, t.max(MAX_SPEC_BLOCK) * d * 2)?;
+        let moe_dedup_i32 = DeviceBuf::alloc(dev, dedup_i32_len * 4)?;
+        let moe_dedup_w = DeviceBuf::alloc(dev, dedup_w_len * 4)?;
+        let moe_inter_f16 = DeviceBuf::alloc(dev, moe_inter_rows * tc.moe_intermediate_size * 2)?;
+        let moe_partials_f32 = DeviceBuf::alloc(dev, t.max(MAX_SPEC_BLOCK) * tc.num_experts_per_tok * d * 4)?;
+        let router_logits = DeviceBuf::alloc(dev, t * tc.n_routed_experts * 4)?;
+        let moe_topk_idx = DeviceBuf::alloc(dev, t * tc.num_experts_per_tok * 4)?;
+        let moe_topk_w = DeviceBuf::alloc(dev, t * tc.num_experts_per_tok * 4)?;
+        let moe_acc_f32 = DeviceBuf::alloc(dev, t * d * 4)?;
+
+        let aux_b: usize = aux_slots.iter().map(|b| b.bytes).sum();
+        let total_bytes = (streams_a.bytes + streams_b.bytes + aux_b + d_step_params.bytes
+            + mhc_flat_f32.bytes + mhc_mix_f32.bytes + mhc_post_f32.bytes + mhc_comb_f32.bytes
+            + collapsed.bytes + normed.bytes + sublayer_out.bytes
+            + qkv_fused.bytes + qkv_a.bytes + qkv_b.bytes + qkv_c.bytes + qkv_d.bytes + qkv_e.bytes + qkv_f.bytes
+            + fgb_fused.bytes + f_mid.bytes + g_mid.bytes + b_raw.bytes + g_f32.bytes + beta_f32.bytes
+            + dsa_in_fused.bytes + dsa_qb_idxq.bytes
+            + q_resid.bytes + q_b.bytes + kv_a_norm.bytes + q_abs.bytes + latent_out.bytes
+            + dsa_attn_out.bytes + idx_q.bytes + idx_k.bytes + idx_gate.bytes + idx_w.bytes
+            + topk_idx_dsa.bytes + mlp_gate_up.bytes + mlp_inter.bytes
+            + moe_x_f16.bytes + moe_dedup_i32.bytes + moe_dedup_w.bytes + moe_inter_f16.bytes + moe_partials_f32.bytes
+            + router_logits.bytes + moe_topk_idx.bytes + moe_topk_w.bytes + moe_acc_f32.bytes) as u64;
+
+        Ok(Self {
+            dev, max_tokens, streams_a, streams_b, aux_slots, d_step_params,
+            mhc_flat_f32, mhc_mix_f32, mhc_post_f32, mhc_comb_f32,
+            collapsed, normed, sublayer_out,
+            qkv_fused, qkv_a, qkv_b, qkv_c, qkv_d, qkv_e, qkv_f, fgb_fused, f_mid, g_mid, b_raw, g_f32, beta_f32,
+            dsa_in_fused, dsa_qb_idxq, q_resid, q_b, kv_a_norm, q_abs, latent_out, dsa_attn_out,
+            idx_q, idx_k, idx_gate, idx_w, topk_idx_dsa,
+            mlp_gate_up, mlp_inter, moe_x_f16, moe_dedup_i32, moe_dedup_w, moe_inter_f16, moe_partials_f32,
+            router_logits, moe_topk_idx, moe_topk_w, moe_acc_f32, total_bytes,
+        })
+    }
+}
+
+/// Separate per-layer KDA state + zero-overhead speculative rollback buffers!
+pub struct KdaLayerState {
+    pub conv_q: DeviceBuf,
+    pub conv_k: DeviceBuf,
+    pub conv_v: DeviceBuf,
+    pub recurrent: DeviceBuf,
+    // Speculative rollback buffers (only ~1.9 MiB/layer!)
+    pub conv_hist_q: DeviceBuf, // [MAX_SPEC_BLOCK, 8192, 4] BF16
+    pub conv_hist_k: DeviceBuf,
+    pub conv_hist_v: DeviceBuf,
+    pub pend_q: DeviceBuf,      // [MAX_SPEC_BLOCK, 8192] BF16
+    pub pend_k: DeviceBuf,
+    pub pend_v: DeviceBuf,
+    pub pend_g: DeviceBuf,      // [MAX_SPEC_BLOCK, 8192] F32
+    pub pend_beta: DeviceBuf,   // [MAX_SPEC_BLOCK, 64] F32
+    pub pending_accept: usize,
+    pub bytes: u64,
+}
+
+impl KdaLayerState {
+    pub fn new(dev: i32, tc: &TextConfig) -> Result<Self, String> {
+        let qkv = tc.linear_num_heads * tc.linear_head_dim;
+        let ksz = tc.linear_conv_kernel_dim;
+        let conv_q = DeviceBuf::alloc_zeroed(dev, qkv * ksz * 2)?;
+        let conv_k = DeviceBuf::alloc_zeroed(dev, qkv * ksz * 2)?;
+        let conv_v = DeviceBuf::alloc_zeroed(dev, qkv * ksz * 2)?;
+        let recurrent = DeviceBuf::alloc_zeroed(dev, tc.linear_num_heads * tc.linear_head_dim * tc.linear_head_dim * 4)?;
+        let conv_hist_q = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * qkv * ksz * 2)?;
+        let conv_hist_k = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * qkv * ksz * 2)?;
+        let conv_hist_v = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * qkv * ksz * 2)?;
+        let pend_q = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * qkv * 2)?;
+        let pend_k = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * qkv * 2)?;
+        let pend_v = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * qkv * 2)?;
+        let pend_g = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * qkv * 4)?;
+        let pend_beta = DeviceBuf::alloc_zeroed(dev, MAX_SPEC_BLOCK * tc.linear_num_heads * 4)?;
+        let bytes = (conv_q.bytes + conv_k.bytes + conv_v.bytes + recurrent.bytes
+            + conv_hist_q.bytes + conv_hist_k.bytes + conv_hist_v.bytes
+            + pend_q.bytes + pend_k.bytes + pend_v.bytes + pend_g.bytes + pend_beta.bytes) as u64;
+        Ok(Self {
+            conv_q, conv_k, conv_v, recurrent,
+            conv_hist_q, conv_hist_k, conv_hist_v,
+            pend_q, pend_k, pend_v, pend_g, pend_beta,
+            pending_accept: 0,
+            bytes,
+        })
+    }
+
+    pub fn reset(&mut self) -> Result<(), String> {
+        self.pending_accept = 0;
+        set_device(self.conv_q.dev)?;
+        self.conv_q.zero()?;
+        self.conv_k.zero()?;
+        self.conv_v.zero()?;
+        self.recurrent.zero()?;
+        Ok(())
+    }
+
+    /// Async D2D snapshot of the live KDA recurrent + causal conv state onto the active CUDA stream.
+    /// Caller must ensure `pending_accept == 0` (flushed).
+    pub fn save_to(&self, snap: &KdaStateSnapshot) -> Result<(), String> {
+        unsafe {
+            check(glm5_kernels::glm5_memcpy_d2d_async(snap.conv_q.as_mut_ptr(), self.conv_q.as_ptr(), self.conv_q.bytes), "kda_save_cq")?;
+            check(glm5_kernels::glm5_memcpy_d2d_async(snap.conv_k.as_mut_ptr(), self.conv_k.as_ptr(), self.conv_k.bytes), "kda_save_ck")?;
+            check(glm5_kernels::glm5_memcpy_d2d_async(snap.conv_v.as_mut_ptr(), self.conv_v.as_ptr(), self.conv_v.bytes), "kda_save_cv")?;
+            check(glm5_kernels::glm5_memcpy_d2d_async(snap.recurrent.as_mut_ptr(), self.recurrent.as_ptr(), self.recurrent.bytes), "kda_save_rec")?;
+        }
+        Ok(())
+    }
+
+    /// Async D2D restore of a previously saved KDA snapshot onto the active CUDA stream.
+    pub fn restore_from(&mut self, snap: &KdaStateSnapshot) -> Result<(), String> {
+        self.pending_accept = 0;
+        unsafe {
+            check(glm5_kernels::glm5_memcpy_d2d_async(self.conv_q.as_mut_ptr(), snap.conv_q.as_ptr(), self.conv_q.bytes), "kda_rest_cq")?;
+            check(glm5_kernels::glm5_memcpy_d2d_async(self.conv_k.as_mut_ptr(), snap.conv_k.as_ptr(), self.conv_k.bytes), "kda_rest_ck")?;
+            check(glm5_kernels::glm5_memcpy_d2d_async(self.conv_v.as_mut_ptr(), snap.conv_v.as_ptr(), self.conv_v.bytes), "kda_rest_cv")?;
+            check(glm5_kernels::glm5_memcpy_d2d_async(self.recurrent.as_mut_ptr(), snap.recurrent.as_ptr(), self.recurrent.bytes), "kda_rest_rec")?;
+        }
+        Ok(())
+    }
+}
+
+/// Compact GPU-resident KDA state snapshot (~4.19 MiB/layer) for exact multi-turn prefix caching.
+pub struct KdaStateSnapshot {
+    pub conv_q: DeviceBuf,
+    pub conv_k: DeviceBuf,
+    pub conv_v: DeviceBuf,
+    pub recurrent: DeviceBuf,
+}
+
+impl KdaStateSnapshot {
+    pub fn new(dev: i32, tc: &TextConfig) -> Result<Self, String> {
+        let qkv = tc.linear_num_heads * tc.linear_head_dim;
+        let ksz = tc.linear_conv_kernel_dim;
+        Ok(Self {
+            conv_q: DeviceBuf::alloc_zeroed(dev, qkv * ksz * 2)?,
+            conv_k: DeviceBuf::alloc_zeroed(dev, qkv * ksz * 2)?,
+            conv_v: DeviceBuf::alloc_zeroed(dev, qkv * ksz * 2)?,
+            recurrent: DeviceBuf::alloc_zeroed(dev, tc.linear_num_heads * tc.linear_head_dim * tc.linear_head_dim * 4)?,
+        })
+    }
+}
+
+pub struct DsaLayerState {
+    pub max_seq: usize,
+    pub kv_cache: DeviceBuf,
+    pub idx_k_cache: DeviceBuf,
+    pub idx_gate_cache: DeviceBuf,
+    pub pool_keys_cache: DeviceBuf,
+    pub bytes: u64,
+}
+
+impl DsaLayerState {
+    pub fn new(dev: i32, max_seq: usize, tc: &TextConfig) -> Result<Self, String> {
+        let kv_cache = DeviceBuf::alloc_zeroed(dev, max_seq * tc.kv_lora_rank * 2)?;
+        let idx_k_cache = DeviceBuf::alloc_zeroed(dev, max_seq * tc.index_head_dim * 2)?;
+        let idx_gate_cache = DeviceBuf::alloc_zeroed(dev, max_seq * tc.index_head_dim * 2)?;
+        let max_pools = (max_seq / tc.index_kpool).max(1);
+        let pool_keys_cache = DeviceBuf::alloc_zeroed(dev, max_pools * tc.index_head_dim * 2)?;
+        let bytes = (kv_cache.bytes + idx_k_cache.bytes + idx_gate_cache.bytes + pool_keys_cache.bytes) as u64;
+        Ok(Self { max_seq, kv_cache, idx_k_cache, idx_gate_cache, pool_keys_cache, bytes })
+    }
+
+    pub fn reset(&self) -> Result<(), String> {
+        // No-op: DSA caches are written sequentially at [0..past_len+s) and attention/indexer strictly masks to < past_len+s.
+        // Avoids gigabyte-scale cudaMemset at 1M context!
+        Ok(())
+    }
+}
+
+pub enum LayerState {
+    Kda(KdaLayerState),
+    Dsa(DsaLayerState),
+}
+
+/// Graph-captureable layer forward: reads `past_len` from `sc.d_step_params[0]` and `pending_accept` from `sc.d_step_params[1]`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_layer_forward_d(
+    layer: &LayerWeights,
+    state: &mut LayerState,
+    cublas: &CublasHandle,
+    sc: &DeviceScratch,
+    tc: &TextConfig,
+    in_streams: &DeviceBuf,
+    out_streams: &DeviceBuf,
+    s: usize,
+    step_id: u64,
+    phase: Phase,
+    speculative_mode: bool,
+    overlap: Option<&SideOverlap<'_>>,
+    mut profiler: Option<&mut Profiler>,
+) -> Result<(), String> {
+    let s_i = s as i32;
+    let d_i = tc.hidden_size as i32;
+    let h_i = tc.hc_mult as i32;
+    let d_past_len = sc.d_step_params.as_i32_ptr();
+    let d_prev_accept = unsafe { sc.d_step_params.as_i32_ptr().add(1) };
+
+    check(
+        unsafe {
+            glm5_kernels::glm5_mhc_pre_norm(
+                cublas.raw,
+                in_streams.as_ptr(), layer.attn_hc.fn_w.as_ptr(),
+                layer.attn_hc.base.as_f32_ptr(), layer.attn_hc.scale.as_f32_ptr(),
+                layer.input_layernorm.as_ptr(),
+                sc.mhc_flat_f32.as_f32_mut_ptr(), sc.mhc_mix_f32.as_f32_mut_ptr(),
+                sc.mhc_post_f32.as_f32_mut_ptr(), sc.mhc_comb_f32.as_f32_mut_ptr(),
+                sc.collapsed.as_mut_ptr(), sc.normed.as_mut_ptr(),
+                s_i, h_i, d_i, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32,
+            )
+        },
+        "mhc_pre_norm_attn",
+    )?;
+
+    match (&layer.attn, state) {
+        (AttnWeights::Kda(kda), LayerState::Kda(kst)) => {
+            run_kda_forward_d(kda, kst, cublas, sc, tc, &sc.normed, &sc.sublayer_out, s, speculative_mode, d_prev_accept)?;
+        }
+        (AttnWeights::Dsa(dsa), LayerState::Dsa(dst)) => {
+            run_dsa_forward_d(dsa, dst, cublas, sc, tc, &sc.normed, &sc.sublayer_out, s, d_past_len)?;
+        }
+        _ => return Err(format!("layer {} state type mismatch", layer.layer_idx)),
+    }
+
+    check(
+        unsafe {
+            glm5_kernels::glm5_mhc_combine(
+                in_streams.as_ptr(), sc.sublayer_out.as_ptr(),
+                sc.mhc_post_f32.as_f32_ptr(), sc.mhc_comb_f32.as_f32_ptr(),
+                out_streams.as_mut_ptr(), s_i, h_i, d_i,
+            )
+        },
+        "mhc_combine_attn",
+    )?;
+
+    check(
+        unsafe {
+            glm5_kernels::glm5_mhc_pre_norm(
+                cublas.raw,
+                out_streams.as_ptr(), layer.ffn_hc.fn_w.as_ptr(),
+                layer.ffn_hc.base.as_f32_ptr(), layer.ffn_hc.scale.as_f32_ptr(),
+                layer.post_attention_layernorm.as_ptr(),
+                sc.mhc_flat_f32.as_f32_mut_ptr(), sc.mhc_mix_f32.as_f32_mut_ptr(),
+                sc.mhc_post_f32.as_f32_mut_ptr(), sc.mhc_comb_f32.as_f32_mut_ptr(),
+                sc.collapsed.as_mut_ptr(), sc.normed.as_mut_ptr(),
+                s_i, h_i, d_i, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32,
+            )
+        },
+        "mhc_pre_norm_ffn",
+    )?;
+
+    match &layer.mlp {
+        MlpWeights::Dense(mlp) => {
+            run_dense_mlp_forward(mlp, cublas, sc, tc, &sc.normed, &sc.sublayer_out, s, tc.intermediate_size)?;
+        }
+        MlpWeights::Moe(moe) => {
+            run_moe_forward_ov(
+                moe, cublas, sc, tc, &sc.normed, &sc.sublayer_out, s,
+                layer.layer_idx, layer.dev as usize, step_id, phase, overlap, profiler.as_deref_mut(),
+            )?;
+        }
+    }
+
+    check(
+        unsafe {
+            glm5_kernels::glm5_mhc_combine(
+                out_streams.as_ptr(), sc.sublayer_out.as_ptr(),
+                sc.mhc_post_f32.as_f32_ptr(), sc.mhc_comb_f32.as_f32_ptr(),
+                in_streams.as_mut_ptr(), s_i, h_i, d_i,
+            )
+        },
+        "mhc_combine_ffn",
+    )?;
+    Ok(())
+}
+
+pub fn run_dense_mlp_forward(
+    mlp: &DenseMlpWeights, cublas: &CublasHandle, sc: &DeviceScratch, tc: &TextConfig,
+    x: &DeviceBuf, out: &DeviceBuf, s: usize, inter_size: usize,
+) -> Result<(), String> {
+    let (s_i, d_i, i_i) = (s as i32, tc.hidden_size as i32, inter_size as i32);
+    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, x.as_ptr(), mlp.gate_up_proj.as_ptr(), sc.mlp_gate_up.as_mut_ptr(), s_i, 2 * i_i, d_i) }, "mlp_gate_up")?;
+    check(unsafe { glm5_kernels::glm5_clamped_swiglu_fused_bf16(sc.mlp_gate_up.as_ptr(), sc.mlp_inter.as_mut_ptr(), s_i, i_i, tc.swiglu_limit) }, "mlp_swiglu_fused")?;
+    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.mlp_inter.as_ptr(), mlp.down_proj.as_ptr(), out.as_mut_ptr(), s_i, d_i, i_i) }, "mlp_down")?;
+    Ok(())
+}
+
+pub fn run_kda_forward(
+    kda: &KdaWeights, kst: &mut KdaLayerState, cublas: &CublasHandle, sc: &DeviceScratch,
+    tc: &TextConfig, x: &DeviceBuf, out: &DeviceBuf, s: usize,
+) -> Result<(), String> {
+    run_kda_forward_d(kda, kst, cublas, sc, tc, x, out, s, false, std::ptr::null())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_kda_forward_d(
+    kda: &KdaWeights, kst: &mut KdaLayerState, cublas: &CublasHandle, sc: &DeviceScratch,
+    tc: &TextConfig, x: &DeviceBuf, out: &DeviceBuf, s: usize, speculative_mode: bool, d_prev_accept: *const i32,
+) -> Result<(), String> {
+    let s_i = s as i32;
+    let d_i = tc.hidden_size as i32;
+    let h_i = tc.linear_num_heads as i32;
+    let hd_i = tc.linear_head_dim as i32;
+    let qkv_i = h_i * hd_i;
+    let ksz = tc.linear_conv_kernel_dim as i32;
+
+    // 1 fused Q+K+V GEMM + 1 fused Q/K/V causal conv1d+SiLU launch!
+    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, x.as_ptr(), kda.qkv_proj.as_ptr(), sc.qkv_fused.as_mut_ptr(), s_i, 3 * qkv_i, d_i) }, "kda_qkv")?;
+    if speculative_mode {
+        check(unsafe {
+            glm5_kernels::glm5_causal_conv1d_silu_qkv_spec_d_bf16(
+                sc.qkv_fused.as_ptr(),
+                kda.q_conv1d.as_ptr(), kda.k_conv1d.as_ptr(), kda.v_conv1d.as_ptr(),
+                kst.conv_q.as_mut_ptr(), kst.conv_k.as_mut_ptr(), kst.conv_v.as_mut_ptr(),
+                kst.conv_hist_q.as_mut_ptr(), kst.conv_hist_k.as_mut_ptr(), kst.conv_hist_v.as_mut_ptr(),
+                d_prev_accept, sc.qkv_d.as_mut_ptr(), sc.qkv_e.as_mut_ptr(), sc.qkv_f.as_mut_ptr(),
+                s_i, qkv_i, ksz,
+            )
+        }, "kda_conv_qkv_spec_d")?;
+    } else {
+        check(unsafe {
+            glm5_kernels::glm5_causal_conv1d_silu_qkv_bf16(
+                sc.qkv_fused.as_ptr(),
+                kda.q_conv1d.as_ptr(), kda.k_conv1d.as_ptr(), kda.v_conv1d.as_ptr(),
+                kst.conv_q.as_mut_ptr(), kst.conv_k.as_mut_ptr(), kst.conv_v.as_mut_ptr(),
+                sc.qkv_d.as_mut_ptr(), sc.qkv_e.as_mut_ptr(), sc.qkv_f.as_mut_ptr(),
+                s_i, qkv_i, ksz,
+            )
+        }, "kda_conv_qkv")?;
+    }
+
+    // 1 fused f_a + g_a + b GEMM -> split -> f_b, g_b!
+    let fgb_i = 2 * hd_i + h_i;
+    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, x.as_ptr(), kda.fgb_proj.as_ptr(), sc.fgb_fused.as_mut_ptr(), s_i, fgb_i, d_i) }, "kda_fgb")?;
+    check(unsafe { glm5_kernels::glm5_split_fgb_bf16(sc.fgb_fused.as_ptr(), sc.f_mid.as_mut_ptr(), sc.g_mid.as_mut_ptr(), sc.b_raw.as_mut_ptr(), s_i, hd_i, h_i) }, "kda_split_fgb")?;
+    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.f_mid.as_ptr(), kda.f_b_proj.as_ptr(), sc.qkv_a.as_mut_ptr(), s_i, qkv_i, hd_i) }, "kda_fb")?;
+    check(
+        unsafe {
+            glm5_kernels::glm5_kda_forget_beta(
+                sc.qkv_a.as_ptr(), kda.dt_bias.as_f32_ptr(), kda.a_log.as_f32_ptr(),
+                sc.b_raw.as_ptr(), sc.g_f32.as_f32_mut_ptr(), sc.beta_f32.as_f32_mut_ptr(),
+                s_i, h_i, hd_i, tc.linear_lower_bound,
+            )
+        },
+        "kda_forget_beta",
+    )?;
+
+    if speculative_mode {
+        check(
+            unsafe {
+                glm5_kernels::glm5_kda_recurrent_spec_d(
+                    kst.pend_q.as_ptr(), kst.pend_k.as_ptr(), kst.pend_v.as_ptr(),
+                    kst.pend_g.as_f32_ptr(), kst.pend_beta.as_f32_ptr(), d_prev_accept,
+                    sc.qkv_d.as_ptr(), sc.qkv_e.as_ptr(), sc.qkv_f.as_ptr(),
+                    sc.g_f32.as_f32_ptr(), sc.beta_f32.as_f32_ptr(), s_i,
+                    kst.recurrent.as_f32_mut_ptr(), sc.qkv_c.as_mut_ptr(), h_i, hd_i,
+                )
+            },
+            "kda_recurrent_spec_d",
+        )?;
+        check(
+            unsafe {
+                glm5_kernels::glm5_kda_save_pending(
+                    sc.qkv_d.as_ptr(), sc.qkv_e.as_ptr(), sc.qkv_f.as_ptr(),
+                    sc.g_f32.as_f32_ptr(), sc.beta_f32.as_f32_ptr(),
+                    kst.pend_q.as_mut_ptr(), kst.pend_k.as_mut_ptr(), kst.pend_v.as_mut_ptr(),
+                    kst.pend_g.as_f32_mut_ptr(), kst.pend_beta.as_f32_mut_ptr(),
+                    s_i, qkv_i, h_i,
+                )
+            },
+            "kda_save_pending",
+        )?;
+    } else {
+        check(
+            unsafe {
+                glm5_kernels::glm5_kda_recurrent(
+                    sc.qkv_d.as_ptr(), sc.qkv_e.as_ptr(), sc.qkv_f.as_ptr(),
+                    sc.g_f32.as_f32_ptr(), sc.beta_f32.as_f32_ptr(),
+                    kst.recurrent.as_f32_mut_ptr(), sc.qkv_c.as_mut_ptr(), s_i, h_i, hd_i,
+                )
+            },
+            "kda_recurrent",
+        )?;
+    }
+
+    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.g_mid.as_ptr(), kda.g_b_proj.as_ptr(), sc.qkv_b.as_mut_ptr(), s_i, qkv_i, hd_i) }, "kda_gb")?;
+    check(unsafe { glm5_kernels::glm5_rmsnorm_gated_bf16(sc.qkv_c.as_ptr(), sc.qkv_b.as_ptr(), kda.o_norm.as_ptr(), sc.qkv_d.as_mut_ptr(), s_i, h_i, hd_i, tc.rms_norm_eps) }, "kda_onorm")?;
+    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.qkv_d.as_ptr(), kda.o_proj.as_ptr(), out.as_mut_ptr(), s_i, d_i, qkv_i) }, "kda_o")?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_dsa_forward(
+    dsa: &DsaWeights, dst: &mut DsaLayerState, cublas: &CublasHandle, sc: &DeviceScratch,
+    tc: &TextConfig, x: &DeviceBuf, out: &DeviceBuf, s: usize, past_len: usize,
+) -> Result<(), String> {
+    if past_len + s > dst.max_seq {
+        return Err(format!("DSA KV cache overflow: {} + {} > {}", past_len, s, dst.max_seq));
+    }
+    let params: [i32; 2] = [past_len as i32, 0];
+    let p_bytes = unsafe { std::slice::from_raw_parts(params.as_ptr() as *const u8, 8) };
+    sc.d_step_params.copy_from_host_async(p_bytes)?;
+    run_dsa_forward_d(dsa, dst, cublas, sc, tc, x, out, s, sc.d_step_params.as_i32_ptr())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_dsa_forward_d(
+    dsa: &DsaWeights, dst: &mut DsaLayerState, cublas: &CublasHandle, sc: &DeviceScratch,
+    tc: &TextConfig, x: &DeviceBuf, out: &DeviceBuf, s: usize, d_past_len: *const i32,
+) -> Result<(), String> {
+    let (s_i, d_i, h_i) = (s as i32, tc.hidden_size as i32, tc.num_attention_heads as i32);
+    let (q_rank, kv_rank) = (tc.q_lora_rank as i32, tc.kv_lora_rank as i32);
+    let (qk_dim, v_dim) = (tc.qk_nope_head_dim as i32, tc.v_head_dim as i32);
+    let (ih, id, kpool) = (tc.index_n_heads as i32, tc.index_head_dim as i32, tc.index_kpool as i32);
+
+    let in_dim = q_rank + kv_rank + 2 * id + ih;
+    let qb_dim = h_i * qk_dim;
+    let idxq_dim = ih * id;
+    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, x.as_ptr(), dsa.in_proj.as_ptr(), sc.dsa_in_fused.as_mut_ptr(), s_i, in_dim, d_i) }, "dsa_in_proj")?;
+    check(unsafe {
+        glm5_kernels::glm5_dsa_split_norm_bf16(
+            sc.dsa_in_fused.as_ptr(),
+            dsa.q_a_layernorm.as_ptr(), dsa.kv_a_layernorm.as_ptr(),
+            dsa.idx_k_norm_w.as_ptr(), dsa.idx_k_norm_b.as_ptr(),
+            sc.q_resid.as_mut_ptr(), sc.kv_a_norm.as_mut_ptr(), sc.idx_k.as_mut_ptr(), sc.idx_gate.as_mut_ptr(), sc.idx_w.as_mut_ptr(),
+            s_i, q_rank, kv_rank, id, ih, tc.rms_norm_eps, 1e-6,
+        )
+    }, "dsa_split_norm")?;
+    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.q_resid.as_ptr(), dsa.qb_idxq_proj.as_ptr(), sc.dsa_qb_idxq.as_mut_ptr(), s_i, qb_dim + idxq_dim, q_rank) }, "dsa_qb_idxq")?;
+    check(unsafe { glm5_kernels::glm5_split_2d_bf16(sc.dsa_qb_idxq.as_ptr(), sc.q_b.as_mut_ptr(), sc.idx_q.as_mut_ptr(), s_i, qb_dim, idxq_dim) }, "dsa_qb_idxq_split")?;
+
+    check(unsafe {
+        glm5_kernels::glm5_dsa_append_caches_d(
+            dst.kv_cache.as_mut_ptr(), dst.idx_k_cache.as_mut_ptr(), dst.idx_gate_cache.as_mut_ptr(),
+            sc.kv_a_norm.as_ptr(), sc.idx_k.as_ptr(), sc.idx_gate.as_ptr(),
+            d_past_len, s_i, kv_rank, id,
+        )
+    }, "dsa_append_caches_d")?;
+
+    check(unsafe {
+        glm5_kernels::glm5_dsa_compress_pools_d(
+            dst.idx_k_cache.as_ptr(), dst.idx_gate_cache.as_ptr(),
+            dsa.idx_compress_ape.as_ptr(), dst.pool_keys_cache.as_mut_ptr(),
+            d_past_len, s_i, kpool, id,
+        )
+    }, "dsa_compress_pools_d")?;
+
+    check(unsafe {
+        glm5_kernels::glm5_dsa_indexer_topk_d(
+            sc.idx_q.as_ptr(), sc.idx_w.as_ptr(), dst.pool_keys_cache.as_ptr(),
+            sc.topk_idx_dsa.as_i32_mut_ptr(), s_i, d_past_len, ih, id, kpool, tc.index_topk as i32,
+        )
+    }, "dsa_indexer_topk_d")?;
+
+    check(unsafe { glm5_kernels::glm5_mla_absorb_q(cublas.raw, sc.q_b.as_ptr(), dsa.kv_b_proj.as_ptr(), sc.q_abs.as_mut_ptr(), s_i, h_i, qk_dim, v_dim, kv_rank) }, "mla_absorb_q")?;
+    let scale = 1.0f32 / (tc.qk_nope_head_dim as f32).sqrt();
+    let topk_w = (tc.index_topk + tc.index_kpool - 1) as i32;
+    check(unsafe { glm5_kernels::glm5_mla_sparse_attn(sc.q_abs.as_ptr(), dst.kv_cache.as_ptr(), sc.topk_idx_dsa.as_i32_ptr(), sc.latent_out.as_mut_ptr(), s_i, h_i, kv_rank, topk_w, scale) }, "mla_sparse_attn")?;
+    check(unsafe { glm5_kernels::glm5_mla_unabsorb_v(cublas.raw, sc.latent_out.as_ptr(), dsa.kv_b_proj.as_ptr(), sc.dsa_attn_out.as_mut_ptr(), s_i, h_i, qk_dim, v_dim, kv_rank) }, "mla_unabsorb_v")?;
+    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.dsa_attn_out.as_ptr(), dsa.o_proj.as_ptr(), out.as_mut_ptr(), s_i, d_i, h_i * v_dim) }, "dsa_o_proj")?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_moe_forward(
+    moe: &MoeWeights, cublas: &CublasHandle, sc: &DeviceScratch, tc: &TextConfig,
+    x: &DeviceBuf, out: &DeviceBuf, s: usize, layer_idx: usize, dev_id: usize,
+    step_id: u64, phase: Phase, profiler: Option<&mut Profiler>,
+) -> Result<(), String> {
+    run_moe_forward_ov(moe, cublas, sc, tc, x, out, s, layer_idx, dev_id, step_id, phase, None, profiler)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_moe_forward_ov(
+    moe: &MoeWeights, cublas: &CublasHandle, sc: &DeviceScratch, tc: &TextConfig,
+    x: &DeviceBuf, out: &DeviceBuf, s: usize, layer_idx: usize, dev_id: usize,
+    step_id: u64, phase: Phase, overlap: Option<&SideOverlap<'_>>, profiler: Option<&mut Profiler>,
+) -> Result<(), String> {
+    let prof_on = profiler.as_ref().map(|p| p.is_enabled()).unwrap_or(false);
+    let t0 = if prof_on { Some(Instant::now()) } else { None };
+    let (s_i, d_i, e_i, k_i) = (s as i32, tc.hidden_size as i32, tc.n_routed_experts as i32, tc.num_experts_per_tok as i32);
+
+    // Overlap shared expert on side_stream concurrently with routed MoE (100% CUDA-Graph captureable!)
+    if let Some(ov) = overlap.filter(|_| !prof_on) {
+        ov.ev_fork.record(ov.main_stream)?;
+        ov.ev_fork.wait_on(ov.side_stream)?;
+        ov.side_stream.activate()?;
+        run_dense_mlp_forward(&moe.shared, ov.side_cublas, sc, tc, x, out, s, tc.moe_intermediate_size)?;
+        ov.ev_join.record(ov.side_stream)?;
+        ov.main_stream.activate()?;
+    }
+
+    check(unsafe { glm5_kernels::glm5_linear_bf16_to_f32(cublas.raw, x.as_ptr(), moe.router_weight.as_ptr(), sc.router_logits.as_f32_mut_ptr(), s_i, e_i, d_i) }, "moe_router_logits")?;
+    check(unsafe {
+        glm5_kernels::glm5_moe_router_topk(
+            sc.router_logits.as_f32_ptr(), moe.router_bias.as_f32_ptr(),
+            sc.moe_topk_idx.as_i32_mut_ptr(), sc.moe_topk_w.as_f32_mut_ptr(),
+            s_i, e_i, k_i, if tc.norm_topk_prob { 1 } else { 0 }, tc.routed_scaling_factor,
+        )
+    }, "moe_router_topk")?;
+
+    // MARLIN-REPACKED NATIVE sm_80 TENSOR CORE (mma.sync.m16n8k16) W4A16 MoE (~1.25 TB/s!)
+    // Deduplicates experts on GPU, fuses gate+up+SwiGLU, 100% static grid -> CUDA Graph compatible!
+    check(
+        unsafe {
+            glm5_kernels::glm5_moe_w4a16_marlin_gpu(
+                x.as_ptr(),
+                sc.moe_topk_idx.as_i32_ptr(),
+                sc.moe_topk_w.as_f32_ptr(),
+                moe.d_gate_p_ptrs.as_ptr_array(),
+                moe.d_gate_s_ptrs.as_ptr_array(),
+                moe.d_up_p_ptrs.as_ptr_array(),
+                moe.d_up_s_ptrs.as_ptr_array(),
+                moe.d_down_p_ptrs.as_ptr_array(),
+                moe.d_down_s_ptrs.as_ptr_array(),
+                sc.moe_x_f16.as_mut_ptr(),
+                sc.moe_dedup_i32.as_i32_mut_ptr(),
+                sc.moe_dedup_w.as_f32_mut_ptr(),
+                sc.moe_inter_f16.as_mut_ptr(),
+                sc.moe_partials_f32.as_f32_mut_ptr(),
+                sc.moe_acc_f32.as_f32_mut_ptr(),
+                s_i,
+                k_i,
+                d_i,
+                tc.moe_intermediate_size as i32,
+                tc.swiglu_limit,
+            )
+        },
+        "moe_w4a16_marlin_gpu",
+    )?;
+
+    if let Some(ov) = overlap.filter(|_| !prof_on) {
+        ov.ev_join.wait_on(ov.main_stream)?;
+    } else {
+        run_dense_mlp_forward(&moe.shared, cublas, sc, tc, x, out, s, tc.moe_intermediate_size)?;
+    }
+    check(unsafe { glm5_kernels::glm5_add_f32_bf16_to_bf16(sc.moe_acc_f32.as_f32_ptr(), out.as_ptr(), out.as_mut_ptr(), s_i * d_i) }, "moe_add_shared")?;
+
+    if let (Some(prof), Some(start)) = (profiler, t0) {
+        let n_assign = s * tc.num_experts_per_tok;
+        let mut h_idx = vec![0i32; n_assign];
+        let h_idx_bytes = unsafe { std::slice::from_raw_parts_mut(h_idx.as_mut_ptr() as *mut u8, n_assign * 4) };
+        sc.moe_topk_idx.copy_to_host(h_idx_bytes)?;
+        let dur_ns = if prof.level() == ProfilerLevel::Trace {
+            sync_device()?;
+            start.elapsed().as_nanos() as u64
+        } else {
+            start.elapsed().as_nanos() as u64
+        };
+        let routed_usize: Vec<usize> = h_idx.iter().map(|&v| v as usize).collect();
+        prof.record_moe_step(step_id, layer_idx, dev_id, phase, &routed_usize, moe.single_expert_bytes, dur_ns, 0, 0, 0);
+    }
+    Ok(())
+}
+
+pub struct StageRunner {
+    pub dev: i32,
+    pub layer_start: usize,
+    pub layer_end: usize,
+    pub stream: CudaStream,
+    pub cublas: CublasHandle,
+    pub side_stream: CudaStream,
+    pub side_cublas: CublasHandle,
+    pub ev_fork: CudaEvent,
+    pub ev_join: CudaEvent,
+    pub scratch: DeviceScratch,
+    pub layers: Vec<LayerWeights>,
+    pub embed_tokens: Option<DeviceBuf>,
+    pub final_norm: Option<DeviceBuf>,
+    pub lm_head: Option<DeviceBuf>,
+    pub d_tokens: Option<DeviceBuf>,
+    pub d_logits: Option<DeviceBuf>,      // [MAX_SPEC_BLOCK, vocab_size] F32 on GPU 3
+    pub d_argmax_ids: Option<DeviceBuf>,  // [MAX_SPEC_BLOCK] I32 on GPU 3
+    pub fixed_bytes: u64,
+    pub expert_bytes: u64,
+    pub total_hbm_bytes: u64,
+}
+
+pub struct SeqCache {
+    pub max_seq: usize,
+    pub seq_len: usize,
+    pub pending_accept: usize,
+    pub ema_accept: f32,
+    pub stage_states: Vec<Vec<LayerState>>,
+    pub kda_bytes_per_dev: Vec<u64>,
+    pub dsa_bytes_per_dev: Vec<u64>,
+    pub warmed_s1: bool,
+    pub warmed_spec: [bool; 3], // S = 4, 6, 8
+    pub graphs_s1: Option<Vec<CudaGraphExec>>,
+    pub graphs_spec: [Option<Vec<CudaGraphExec>>; 3], // S = 4, 6, 8
+}
+
+impl SeqCache {
+    pub fn reset(&mut self) -> Result<(), String> {
+        self.seq_len = 0;
+        self.pending_accept = 0;
+        self.ema_accept = 4.5;
+        for st_vec in &mut self.stage_states {
+            for ls in st_vec {
+                match ls {
+                    LayerState::Kda(k) => k.reset()?,
+                    LayerState::Dsa(d) => d.reset()?,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Glm5Engine {
+    pub config: RootConfig,
+    pub stages: Vec<StageRunner>,
+    pub dflash2: Option<DFlash2Model>,
+    pub vision: Option<VisionEncoder>,
+    pub max_chunk_tokens: usize,
+    pub max_seq_len: usize,
+}
+
+impl Glm5Engine {
+    pub fn load_4gpu(
+        model_dir: &Path,
+        dflash2_dir: Option<&Path>,
+        max_chunk_tokens: usize,
+        max_seq_len: usize,
+    ) -> Result<Self, String> {
+        Self::load_4gpu_with_options(model_dir, dflash2_dir, true, max_chunk_tokens, max_seq_len)
+    }
+
+    pub fn load_4gpu_with_options(
+        model_dir: &Path,
+        dflash2_dir: Option<&Path>,
+        enable_vision: bool,
+        max_chunk_tokens: usize,
+        max_seq_len: usize,
+    ) -> Result<Self, String> {
+        let config = RootConfig::load(model_dir)?;
+        let n_dev = device_count()?;
+        if n_dev < 4 {
+            return Err(format!("expected 4 SM80 GPUs, found {}", n_dev));
+        }
+
+        let t0 = Instant::now();
+        eprintln!(
+            "[glm5-engine] Loading GLM-5.3-Flash W4A16 (Marlin-repacked sm_80, vision={}) across 4x CMP 170HX (splits={:?})...",
+            enable_vision && config.vision_config.is_some(),
+            DEFAULT_SPLITS_4GPU
+        );
+
+        let tc = &config.text_config;
+        let mut stages = Vec::with_capacity(4);
+        // Load stages sequentially so single SATA SSD reads sequentially without 4-way seek thrashing
+        for (stage_idx, &(lo, hi)) in DEFAULT_SPLITS_4GPU.iter().enumerate() {
+            let dev = stage_idx as i32;
+            set_device(dev)?;
+            set_stream(std::ptr::null_mut())?;
+            let (_, total_hbm) = mem_get_info(dev)?;
+            let layers_list: Vec<usize> = (lo..hi).collect();
+            let include_embed = stage_idx == 0;
+            let include_head = stage_idx == 3;
+            let shards = ModelShards::open_for_layers(model_dir, &layers_list, include_embed, include_head)?;
+
+            let stream = CudaStream::new(dev)?;
+            let cublas = CublasHandle::new(dev)?;
+            cublas.set_stream(&stream)?;
+            let side_stream = CudaStream::new(dev)?;
+            let side_cublas = CublasHandle::new(dev)?;
+            side_cublas.set_stream(&side_stream)?;
+            let ev_fork = CudaEvent::new(dev)?;
+            let ev_join = CudaEvent::new(dev)?;
+            let scratch = DeviceScratch::new(dev, max_chunk_tokens, tc)?;
+
+            let mut fixed_bytes = 0u64;
+            let mut expert_bytes = 0u64;
+
+            let embed_tokens = if include_embed {
+                let b = load_bf16_buf(&shards, dev, "model.language_model.embed_tokens.weight")?;
+                fixed_bytes += b.bytes as u64;
+                Some(b)
+            } else {
+                None
+            };
+            let d_tokens = if include_embed {
+                Some(DeviceBuf::alloc(dev, max_chunk_tokens * 4)?)
+            } else {
+                None
+            };
+
+            let mut layers = Vec::with_capacity(hi - lo);
+            for li in lo..hi {
+                let lw = LayerWeights::load(&shards, tc, li, dev)?;
+                fixed_bytes += lw.fixed_bytes;
+                expert_bytes += lw.expert_bytes;
+                layers.push(lw);
+            }
+
+            let (final_norm, lm_head, d_logits, d_argmax_ids) = if include_head {
+                let fn_b = load_bf16_buf(&shards, dev, "model.language_model.norm.weight")?;
+                let lh_b = load_bf16_buf(&shards, dev, "lm_head.weight")?;
+                let dl = DeviceBuf::alloc(dev, MAX_SPEC_BLOCK * tc.vocab_size * 4)?;
+                let da = DeviceBuf::alloc(dev, MAX_SPEC_BLOCK * 4)?;
+                fixed_bytes += (fn_b.bytes + lh_b.bytes) as u64;
+                (Some(fn_b), Some(lh_b), Some(dl), Some(da))
+            } else {
+                (None, None, None, None)
+            };
+
+            sync_device()?;
+            let (free_after, _) = mem_get_info(dev)?;
+            eprintln!(
+                "[glm5-engine] GPU {} ready: layers {}..{} | fixed={:.2} GiB experts={:.2} GiB free={:.2} GiB",
+                dev, lo, hi - 1,
+                fixed_bytes as f64 / 1073741824.0,
+                expert_bytes as f64 / 1073741824.0,
+                free_after as f64 / 1073741824.0,
+            );
+
+            stages.push(StageRunner {
+                dev, layer_start: lo, layer_end: hi, stream, cublas, side_stream, side_cublas, ev_fork, ev_join, scratch, layers,
+                embed_tokens, final_norm, lm_head, d_tokens, d_logits, d_argmax_ids,
+                fixed_bytes, expert_bytes, total_hbm_bytes: total_hbm as u64,
+            });
+        }
+
+        let vision = if enable_vision {
+            if let Some(ref vcfg) = config.vision_config {
+                let first_dev = stages[0].dev;
+                set_device(first_dev)?;
+                set_stream(std::ptr::null_mut())?;
+                let vis = VisionEncoder::load(model_dir, vcfg, first_dev)?;
+                sync_device()?;
+                Some(vis)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let dflash2 = if let Some(df_dir) = dflash2_dir {
+            let emb0 = stages[0].embed_tokens.as_ref().unwrap();
+            let last_dev = stages.last().unwrap().dev;
+            set_device(last_dev)?;
+            set_stream(std::ptr::null_mut())?;
+            let df = DFlash2Model::load(df_dir, emb0, last_dev, max_chunk_tokens)?;
+            sync_device()?;
+            Some(df)
+        } else {
+            None
+        };
+
+        eprintln!("[glm5-engine] All 4 GPUs loaded in {:.2}s!", t0.elapsed().as_secs_f64());
+        Ok(Self { config, stages, dflash2, vision, max_chunk_tokens, max_seq_len })
+    }
+
+    /// Compute exact max context length per slot and total KV pool capacity from actual free VRAM across all 4 GPUs.
+    /// `gpu_memory_utilization` (e.g. 0.90) controls how much of total GPU HBM may be used.
+    /// If `requested_max_seq == 0`, maximizes context length per slot up to the VRAM ceiling (capped at 1,048,576 by default if > 1M, or exact pool).
+    pub fn compute_auto_kv_capacity(
+        &self,
+        gpu_memory_utilization: f64,
+        num_slots: usize,
+        requested_max_seq: usize,
+    ) -> Result<(usize, usize), String> {
+        let tc = &self.config.text_config;
+        let slots = num_slots.max(1);
+        let util = gpu_memory_utilization.clamp(0.50, 0.96);
+        let bytes_per_tok_per_dsa = tc.kv_lora_rank * 2
+            + tc.index_head_dim * 2
+            + tc.index_head_dim * 2
+            + (tc.index_head_dim * 2) / tc.index_kpool.max(1); // 1600 B/tok
+        let qkv = tc.linear_num_heads * tc.linear_head_dim;
+        let ksz = tc.linear_conv_kernel_dim;
+        let kda_snap_bytes = 3 * qkv * ksz * 2
+            + tc.linear_num_heads * tc.linear_head_dim * tc.linear_head_dim * 4;
+        // Include 2 per-slot KDA prefix-cache snapshots (prompt-end + system+tools preamble)
+        let kda_layer_bytes = kda_snap_bytes * 3
+            + 3 * MAX_SPEC_BLOCK * qkv * ksz * 2
+            + 3 * MAX_SPEC_BLOCK * qkv * 2
+            + MAX_SPEC_BLOCK * qkv * 4
+            + MAX_SPEC_BLOCK * tc.linear_num_heads * 4;
+        let dflash_cache_bytes = if self.dflash2.is_some() {
+            let ring_b = 40 * 1024 * 1024;
+            let tap_b = 5 * self.max_chunk_tokens * tc.hidden_size * 2;
+            // Live ring + 2 prefix-cache snapshots
+            ring_b * 3 + tap_b + 8 * 1024 * 1024
+        } else {
+            0
+        };
+
+        let mut min_slot_max_seq = usize::MAX;
+        for (stage_idx, st) in self.stages.iter().enumerate() {
+            let (free_b, total_b) = mem_get_info(st.dev)?;
+            let vision_scratch_reserve = if stage_idx == 0 && self.vision.is_some() {
+                512 * 1024 * 1024
+            } else {
+                0
+            };
+            let reserve_b = (((1.0 - util) * total_b as f64) as usize).max(768 * 1024 * 1024) + vision_scratch_reserve;
+            let usable_b = free_b.saturating_sub(reserve_b);
+            let n_kda = st.layers.iter().filter(|l| matches!(l.attn, AttnWeights::Kda(_))).count();
+            let n_dsa = st.layers.iter().filter(|l| matches!(l.attn, AttnWeights::Dsa(_))).count();
+            let fixed_slots_b = slots * (n_kda * kda_layer_bytes + if stage_idx + 1 == self.stages.len() { dflash_cache_bytes } else { 0 });
+            let kv_budget_b = usable_b.saturating_sub(fixed_slots_b);
+            if n_dsa > 0 {
+                let max_toks_dev = kv_budget_b / (n_dsa * bytes_per_tok_per_dsa * slots);
+                min_slot_max_seq = min_slot_max_seq.min(max_toks_dev);
+            }
+        }
+        // Align down to 4096 tokens cleanly
+        let max_vram_seq_per_slot = (min_slot_max_seq / 4096) * 4096;
+        let eff_max_seq = if requested_max_seq == 0 {
+            max_vram_seq_per_slot
+        } else {
+            requested_max_seq.min(max_vram_seq_per_slot)
+        };
+        if eff_max_seq < 4096 {
+            return Err(format!(
+                "Insufficient VRAM for {} slots at util={:.2} (only {} tokens/slot fit)",
+                slots, util, max_vram_seq_per_slot
+            ));
+        }
+        Ok((eff_max_seq, eff_max_seq * slots))
+    }
+
+    pub fn alloc_seq_cache(&self, max_seq: usize) -> Result<SeqCache, String> {
+        let tc = &self.config.text_config;
+        let eff_max = if self.max_seq_len == 0 { max_seq } else { max_seq.min(self.max_seq_len) };
+        let mut stage_states = Vec::with_capacity(self.stages.len());
+        let mut kda_bytes_per_dev = Vec::with_capacity(self.stages.len());
+        let mut dsa_bytes_per_dev = Vec::with_capacity(self.stages.len());
+
+        for st in &self.stages {
+            set_device(st.dev)?;
+            set_stream(std::ptr::null_mut())?;
+            let mut local = Vec::with_capacity(st.layers.len());
+            let (mut kda_b, mut dsa_b) = (0u64, 0u64);
+            for lw in &st.layers {
+                match lw.attn {
+                    AttnWeights::Kda(_) => {
+                        let ks = KdaLayerState::new(st.dev, tc)?;
+                        kda_b += ks.bytes;
+                        local.push(LayerState::Kda(ks));
+                    }
+                    AttnWeights::Dsa(_) => {
+                        let ds = DsaLayerState::new(st.dev, eff_max, tc)?;
+                        dsa_b += ds.bytes;
+                        local.push(LayerState::Dsa(ds));
+                    }
+                }
+            }
+            sync_device()?;
+            stage_states.push(local);
+            kda_bytes_per_dev.push(kda_b);
+            dsa_bytes_per_dev.push(dsa_b);
+        }
+        Ok(SeqCache {
+            max_seq: eff_max,
+            seq_len: 0,
+            pending_accept: 0,
+            ema_accept: 4.5,
+            stage_states,
+            kda_bytes_per_dev,
+            dsa_bytes_per_dev,
+            warmed_s1: false,
+            warmed_spec: [false, false, false],
+            graphs_s1: None,
+            graphs_spec: [None, None, None],
+        })
+    }
+
+    pub fn alloc_dflash2_cache(&self, max_seq: usize) -> Result<Option<DFlash2Cache>, String> {
+        if let Some(ref df) = self.dflash2 {
+            set_device(df.dev)?;
+            set_stream(std::ptr::null_mut())?;
+            let eff_max = if self.max_seq_len == 0 { max_seq } else { max_seq.min(self.max_seq_len) };
+            let c = DFlash2Cache::new(df.dev, eff_max, self.max_chunk_tokens, &df.cfg)?;
+            sync_device()?;
+            Ok(Some(c))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn populate_profiler_ledgers(&self, profiler: &mut Profiler, cache: &SeqCache) {
+        for (i, st) in self.stages.iter().enumerate() {
+            let kda_b = cache.kda_bytes_per_dev[i];
+            let dsa_b = cache.dsa_bytes_per_dev[i];
+            let ws_b = st.scratch.total_bytes;
+            let reserved = st.fixed_bytes + st.expert_bytes + kda_b + dsa_b + ws_b;
+            profiler.set_device_ledger(DeviceMemoryLedger {
+                device_id: st.dev as usize,
+                fixed_weights_bytes: st.fixed_bytes,
+                expert_weights_bytes: st.expert_bytes,
+                kda_state_bytes: kda_b,
+                dsa_kv_index_bytes: dsa_b,
+                staging_workspace_bytes: ws_b,
+                active_bytes: reserved,
+                reserved_bytes: reserved,
+                total_hbm_bytes: st.total_hbm_bytes,
+                physical_link_counters: "UNAVAILABLE (not probed; Stage 1 measured PCIe Gen2 x4 ~1.60 GB/s via host)".to_string(),
+            });
+        }
+    }
+
+    /// Flush any uncommitted speculative KDA accept before running non-speculative forward.
+    fn flush_pending_kda(&self, cache: &mut SeqCache) -> Result<(), String> {
+        if cache.pending_accept == 0 {
+            return Ok(());
+        }
+        let tc = &self.config.text_config;
+        let h_i = tc.linear_num_heads as i32;
+        let hd_i = tc.linear_head_dim as i32;
+        let qkv_i = h_i * hd_i;
+        let ksz = tc.linear_conv_kernel_dim as i32;
+        let params: [i32; 2] = [cache.seq_len as i32, cache.pending_accept as i32];
+        let p_bytes = unsafe { std::slice::from_raw_parts(params.as_ptr() as *const u8, 8) };
+
+        for (stage_idx, st) in self.stages.iter().enumerate() {
+            st.stream.activate()?;
+            st.scratch.d_step_params.copy_from_host_async(p_bytes)?;
+            let d_prev = unsafe { st.scratch.d_step_params.as_i32_ptr().add(1) };
+            for (li, lw) in st.layers.iter().enumerate() {
+                if let (AttnWeights::Kda(kda), LayerState::Kda(kst)) = (&lw.attn, &mut cache.stage_states[stage_idx][li]) {
+                    check(unsafe {
+                        glm5_kernels::glm5_causal_conv1d_silu_qkv_spec_d_bf16(
+                            st.scratch.qkv_fused.as_ptr(),
+                            kda.q_conv1d.as_ptr(), kda.k_conv1d.as_ptr(), kda.v_conv1d.as_ptr(),
+                            kst.conv_q.as_mut_ptr(), kst.conv_k.as_mut_ptr(), kst.conv_v.as_mut_ptr(),
+                            kst.conv_hist_q.as_mut_ptr(), kst.conv_hist_k.as_mut_ptr(), kst.conv_hist_v.as_mut_ptr(),
+                            d_prev, st.scratch.qkv_d.as_mut_ptr(), st.scratch.qkv_e.as_mut_ptr(), st.scratch.qkv_f.as_mut_ptr(),
+                            0, qkv_i, ksz,
+                        )
+                    }, "flush_cqkv")?;
+                    check(unsafe {
+                        glm5_kernels::glm5_kda_recurrent_spec_d(
+                            kst.pend_q.as_ptr(), kst.pend_k.as_ptr(), kst.pend_v.as_ptr(),
+                            kst.pend_g.as_f32_ptr(), kst.pend_beta.as_f32_ptr(), d_prev,
+                            st.scratch.qkv_d.as_ptr(), st.scratch.qkv_e.as_ptr(), st.scratch.qkv_f.as_ptr(),
+                            st.scratch.g_f32.as_f32_ptr(), st.scratch.beta_f32.as_f32_ptr(), 0,
+                            kst.recurrent.as_f32_mut_ptr(), st.scratch.qkv_c.as_mut_ptr(), h_i, hd_i,
+                        )
+                    }, "flush_kda_rec")?;
+                }
+            }
+            st.stream.sync()?;
+        }
+        cache.pending_accept = 0;
+        Ok(())
+    }
+
+    /// Execute one stage's entire GPU body on `st.stream` (100% CUDA-Graph captureable when `profiler` is None!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_stage_body_raw(
+        st: &StageRunner,
+        is_first_stage: bool,
+        is_last_stage: bool,
+        tc: &TextConfig,
+        tap_layers_0based: Option<&[usize]>,
+        stage_states: &mut [LayerState],
+        s: usize,
+        speculative_mode: bool,
+        capture_aux: bool,
+        include_head_argmax: Option<usize>, // Some(1) for last-token greedy, Some(b) for all-b spec verify
+        step_id: u64,
+        phase: Phase,
+        visual_splices: Option<(&DeviceBuf, &[(usize, usize, usize)])>,
+        mut profiler: Option<&mut Profiler>,
+    ) -> Result<(), String> {
+        let s_i = s as i32;
+        let d_i = tc.hidden_size as i32;
+        let h_i = tc.hc_mult as i32;
+
+        if is_first_stage {
+            let d_toks = st.d_tokens.as_ref().unwrap();
+            check(unsafe { glm5_kernels::glm5_embedding_bf16(st.embed_tokens.as_ref().unwrap().as_ptr(), d_toks.as_i32_ptr(), st.scratch.collapsed.as_mut_ptr(), s_i, d_i) }, "embedding")?;
+            if let Some((vis_buf, splices)) = visual_splices {
+                let row_bytes = tc.hidden_size * 2;
+                for &(chunk_off, vis_off, cnt) in splices {
+                    let dst = unsafe { (st.scratch.collapsed.as_mut_ptr() as *mut u8).add(chunk_off * row_bytes) as *mut c_void };
+                    let src = unsafe { (vis_buf.as_ptr() as *const u8).add(vis_off * row_bytes) as *const c_void };
+                    check(unsafe { glm5_kernels::glm5_memcpy_d2d_async(dst, src, cnt * row_bytes) }, "visual_splice_d2d")?;
+                }
+            }
+            check(unsafe { glm5_kernels::glm5_mhc_expand_bf16(st.scratch.collapsed.as_ptr(), st.scratch.streams_a.as_mut_ptr(), s_i, h_i, d_i) }, "mhc_expand")?;
+        }
+
+        let overlap = SideOverlap {
+            main_stream: &st.stream,
+            side_stream: &st.side_stream,
+            side_cublas: &st.side_cublas,
+            ev_fork: &st.ev_fork,
+            ev_join: &st.ev_join,
+        };
+        let mut local_tap_slot = 0usize;
+        for (li, lw) in st.layers.iter().enumerate() {
+            run_layer_forward_d(
+                lw,
+                &mut stage_states[li],
+                &st.cublas,
+                &st.scratch,
+                tc,
+                &st.scratch.streams_a,
+                &st.scratch.streams_b,
+                s,
+                step_id,
+                phase,
+                speculative_mode,
+                Some(&overlap),
+                profiler.as_deref_mut(),
+            )?;
+            if capture_aux {
+                if let Some(taps) = tap_layers_0based {
+                    if taps.contains(&lw.layer_idx) {
+                        check(unsafe {
+                            glm5_kernels::glm5_mhc_head_mean_bf16(
+                                st.scratch.streams_a.as_ptr(),
+                                st.scratch.aux_slots[local_tap_slot].as_mut_ptr(),
+                                s_i, h_i, d_i,
+                            )
+                        }, "aux_mhc_mean")?;
+                        local_tap_slot += 1;
+                    }
+                }
+            }
+        }
+
+        if is_last_stage {
+            check(unsafe { glm5_kernels::glm5_mhc_head_mean_bf16(st.scratch.streams_a.as_ptr(), st.scratch.collapsed.as_mut_ptr(), s_i, h_i, d_i) }, "mhc_head_mean")?;
+            check(unsafe { glm5_kernels::glm5_rmsnorm_bf16(st.scratch.collapsed.as_ptr(), st.final_norm.as_ref().unwrap().as_ptr(), st.scratch.normed.as_mut_ptr(), s_i, d_i, tc.rms_norm_eps) }, "final_norm")?;
+            if let Some(n_logits) = include_head_argmax {
+                let d_logits = st.d_logits.as_ref().unwrap();
+                let d_argmax = st.d_argmax_ids.as_ref().unwrap();
+                let src_ptr = if n_logits == 1 {
+                    unsafe { (st.scratch.normed.as_ptr() as *const u8).add((s - 1) * tc.hidden_size * 2) as *const c_void }
+                } else {
+                    st.scratch.normed.as_ptr()
+                };
+                check(unsafe {
+                    glm5_kernels::glm5_linear_bf16_to_f32(
+                        st.cublas.raw, src_ptr, st.lm_head.as_ref().unwrap().as_ptr(),
+                        d_logits.as_f32_mut_ptr(), n_logits as i32, tc.vocab_size as i32, d_i,
+                    )
+                }, "lm_head")?;
+                check(unsafe {
+                    glm5_kernels::glm5_argmax_batch_f32_dev(
+                        d_logits.as_f32_ptr(), n_logits as i32, tc.vocab_size as i32, d_argmax.as_i32_mut_ptr(),
+                    )
+                }, "argmax_dev")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// True Multi-User Micro-Batched Stage Execution (`slices.len() >= 2`, e.g. 2 users x S=4 = S_tot=8)!
+    /// Shares 100% of KDA/DSA/Dense/Shared/mHC/lm_head BF16 weights AND overlapping MoE experts across all users
+    /// in the micro-batch while keeping every user's KDA state and DSA KV cache strictly isolated by `slot_id`!
+    /// Caller must upload `[past_len_0, prev_acc_0, past_len_1, prev_acc_1, ...]` into `st.scratch.d_step_params`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_stage_batch_body(
+        st: &StageRunner,
+        is_first_stage: bool,
+        is_last_stage: bool,
+        tc: &TextConfig,
+        tap_layers_0based: Option<&[usize]>,
+        all_slot_states: &mut [Vec<LayerState>],
+        slices: &[BatchSlice],
+        total_s: usize,
+        capture_aux: bool,
+    ) -> Result<(), String> {
+        let s_i = total_s as i32;
+        let d_i = tc.hidden_size as i32;
+        let h_i = tc.hc_mult as i32;
+        let sc = &st.scratch;
+        let cublas = &st.cublas;
+        let overlap = SideOverlap {
+            main_stream: &st.stream,
+            side_stream: &st.side_stream,
+            side_cublas: &st.side_cublas,
+            ev_fork: &st.ev_fork,
+            ev_join: &st.ev_join,
+        };
+
+        if is_first_stage {
+            let d_toks = st.d_tokens.as_ref().unwrap();
+            check(unsafe { glm5_kernels::glm5_embedding_bf16(st.embed_tokens.as_ref().unwrap().as_ptr(), d_toks.as_i32_ptr(), sc.collapsed.as_mut_ptr(), s_i, d_i) }, "b_embed")?;
+            check(unsafe { glm5_kernels::glm5_mhc_expand_bf16(sc.collapsed.as_ptr(), sc.streams_a.as_mut_ptr(), s_i, h_i, d_i) }, "b_mhc_exp")?;
+        }
+
+        let lin_h = tc.linear_num_heads as i32;
+        let lin_hd = tc.linear_head_dim as i32;
+        let qkv_i = lin_h * lin_hd;
+        let ksz = tc.linear_conv_kernel_dim as i32;
+        let fgb_i = 2 * lin_hd + lin_h;
+
+        let dsa_h = tc.num_attention_heads as i32;
+        let q_rank = tc.q_lora_rank as i32;
+        let kv_rank = tc.kv_lora_rank as i32;
+        let qk_dim = tc.qk_nope_head_dim as i32;
+        let v_dim = tc.v_head_dim as i32;
+        let ih = tc.index_n_heads as i32;
+        let id = tc.index_head_dim as i32;
+        let kpool = tc.index_kpool as i32;
+        let in_dim = q_rank + kv_rank + 2 * id + ih;
+        let qb_dim = dsa_h * qk_dim;
+        let idxq_dim = ih * id;
+        let dsa_scale = 1.0f32 / (tc.qk_nope_head_dim as f32).sqrt();
+        let topk_w = (tc.index_topk + tc.index_kpool - 1) as i32;
+
+        let mut local_tap_slot = 0usize;
+        for (li, lw) in st.layers.iter().enumerate() {
+            // 1. Batched mHC pre + input layernorm
+            check(unsafe {
+                glm5_kernels::glm5_mhc_pre(
+                    sc.streams_a.as_ptr(), lw.attn_hc.fn_w.as_ptr(),
+                    lw.attn_hc.base.as_f32_ptr(), lw.attn_hc.scale.as_f32_ptr(),
+                    sc.mhc_flat_f32.as_f32_mut_ptr(), sc.mhc_mix_f32.as_f32_mut_ptr(),
+                    sc.mhc_post_f32.as_f32_mut_ptr(), sc.mhc_comb_f32.as_f32_mut_ptr(),
+                    sc.collapsed.as_mut_ptr(), s_i, h_i, d_i, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32,
+                )
+            }, "b_mhc_pre_a")?;
+            check(unsafe { glm5_kernels::glm5_rmsnorm_bf16(sc.collapsed.as_ptr(), lw.input_layernorm.as_ptr(), sc.normed.as_mut_ptr(), s_i, d_i, tc.rms_norm_eps) }, "b_in_ln")?;
+
+            // 2. Attention: batched projections + per-slot stateful recurrence / sparse MLA
+            match &lw.attn {
+                AttnWeights::Kda(kda) => {
+                    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.normed.as_ptr(), kda.qkv_proj.as_ptr(), sc.qkv_fused.as_mut_ptr(), s_i, 3 * qkv_i, d_i) }, "b_kda_qkv")?;
+                    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.normed.as_ptr(), kda.fgb_proj.as_ptr(), sc.fgb_fused.as_mut_ptr(), s_i, fgb_i, d_i) }, "b_kda_fgb")?;
+                    check(unsafe { glm5_kernels::glm5_split_fgb_bf16(sc.fgb_fused.as_ptr(), sc.f_mid.as_mut_ptr(), sc.g_mid.as_mut_ptr(), sc.b_raw.as_mut_ptr(), s_i, lin_hd, lin_h) }, "b_kda_sfgb")?;
+                    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.f_mid.as_ptr(), kda.f_b_proj.as_ptr(), sc.qkv_a.as_mut_ptr(), s_i, qkv_i, lin_hd) }, "b_kda_fb")?;
+                    check(unsafe {
+                        glm5_kernels::glm5_kda_forget_beta(
+                            sc.qkv_a.as_ptr(), kda.dt_bias.as_f32_ptr(), kda.a_log.as_f32_ptr(),
+                            sc.b_raw.as_ptr(), sc.g_f32.as_f32_mut_ptr(), sc.beta_f32.as_f32_mut_ptr(),
+                            s_i, lin_h, lin_hd, tc.linear_lower_bound,
+                        )
+                    }, "b_kda_fb_act")?;
+
+                    let mut tok_off = 0usize;
+                    for (ui, sl) in slices.iter().enumerate() {
+                        let su_i = sl.s as i32;
+                        let d_prev = unsafe { sc.d_step_params.as_i32_ptr().add(ui * 2 + 1) };
+                        let LayerState::Kda(kst) = &mut all_slot_states[sl.slot_id][li] else {
+                            return Err("batch KDA state mismatch".to_string());
+                        };
+                        let qkv_u = unsafe { (sc.qkv_fused.as_ptr() as *const u8).add(tok_off * (3 * qkv_i as usize) * 2) as *const c_void };
+                        let qd_u = unsafe { (sc.qkv_d.as_mut_ptr() as *mut u8).add(tok_off * (qkv_i as usize) * 2) as *mut c_void };
+                        let qe_u = unsafe { (sc.qkv_e.as_mut_ptr() as *mut u8).add(tok_off * (qkv_i as usize) * 2) as *mut c_void };
+                        let qf_u = unsafe { (sc.qkv_f.as_mut_ptr() as *mut u8).add(tok_off * (qkv_i as usize) * 2) as *mut c_void };
+                        let qc_u = unsafe { (sc.qkv_c.as_mut_ptr() as *mut u8).add(tok_off * (qkv_i as usize) * 2) as *mut c_void };
+                        let g_u = unsafe { sc.g_f32.as_f32_ptr().add(tok_off * (qkv_i as usize)) };
+                        let b_u = unsafe { sc.beta_f32.as_f32_ptr().add(tok_off * (lin_h as usize)) };
+
+                        check(unsafe {
+                            glm5_kernels::glm5_causal_conv1d_silu_qkv_spec_d_bf16(
+                                qkv_u, kda.q_conv1d.as_ptr(), kda.k_conv1d.as_ptr(), kda.v_conv1d.as_ptr(),
+                                kst.conv_q.as_mut_ptr(), kst.conv_k.as_mut_ptr(), kst.conv_v.as_mut_ptr(),
+                                kst.conv_hist_q.as_mut_ptr(), kst.conv_hist_k.as_mut_ptr(), kst.conv_hist_v.as_mut_ptr(),
+                                d_prev, qd_u, qe_u, qf_u, su_i, qkv_i, ksz,
+                            )
+                        }, "b_kda_conv")?;
+                        check(unsafe {
+                            glm5_kernels::glm5_kda_recurrent_spec_d(
+                                kst.pend_q.as_ptr(), kst.pend_k.as_ptr(), kst.pend_v.as_ptr(),
+                                kst.pend_g.as_f32_ptr(), kst.pend_beta.as_f32_ptr(), d_prev,
+                                qd_u, qe_u, qf_u, g_u, b_u, su_i,
+                                kst.recurrent.as_f32_mut_ptr(), qc_u, lin_h, lin_hd,
+                            )
+                        }, "b_kda_rec")?;
+                        check(unsafe {
+                            glm5_kernels::glm5_kda_save_pending(
+                                qd_u, qe_u, qf_u, g_u, b_u,
+                                kst.pend_q.as_mut_ptr(), kst.pend_k.as_mut_ptr(), kst.pend_v.as_mut_ptr(),
+                                kst.pend_g.as_f32_mut_ptr(), kst.pend_beta.as_f32_mut_ptr(),
+                                su_i, qkv_i, lin_h,
+                            )
+                        }, "b_kda_pend")?;
+                        tok_off += sl.s;
+                    }
+
+                    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.g_mid.as_ptr(), kda.g_b_proj.as_ptr(), sc.qkv_b.as_mut_ptr(), s_i, qkv_i, lin_hd) }, "b_kda_gb")?;
+                    check(unsafe { glm5_kernels::glm5_rmsnorm_gated_bf16(sc.qkv_c.as_ptr(), sc.qkv_b.as_ptr(), kda.o_norm.as_ptr(), sc.qkv_d.as_mut_ptr(), s_i, lin_h, lin_hd, tc.rms_norm_eps) }, "b_kda_onorm")?;
+                    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.qkv_d.as_ptr(), kda.o_proj.as_ptr(), sc.sublayer_out.as_mut_ptr(), s_i, d_i, qkv_i) }, "b_kda_o")?;
+                }
+                AttnWeights::Dsa(dsa) => {
+                    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.normed.as_ptr(), dsa.in_proj.as_ptr(), sc.dsa_in_fused.as_mut_ptr(), s_i, in_dim, d_i) }, "b_dsa_in")?;
+                    check(unsafe {
+                        glm5_kernels::glm5_dsa_split_norm_bf16(
+                            sc.dsa_in_fused.as_ptr(), dsa.q_a_layernorm.as_ptr(), dsa.kv_a_layernorm.as_ptr(),
+                            dsa.idx_k_norm_w.as_ptr(), dsa.idx_k_norm_b.as_ptr(),
+                            sc.q_resid.as_mut_ptr(), sc.kv_a_norm.as_mut_ptr(), sc.idx_k.as_mut_ptr(), sc.idx_gate.as_mut_ptr(), sc.idx_w.as_mut_ptr(),
+                            s_i, q_rank, kv_rank, id, ih, tc.rms_norm_eps, 1e-6,
+                        )
+                    }, "b_dsa_sn")?;
+                    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.q_resid.as_ptr(), dsa.qb_idxq_proj.as_ptr(), sc.dsa_qb_idxq.as_mut_ptr(), s_i, qb_dim + idxq_dim, q_rank) }, "b_dsa_qb")?;
+                    check(unsafe { glm5_kernels::glm5_split_2d_bf16(sc.dsa_qb_idxq.as_ptr(), sc.q_b.as_mut_ptr(), sc.idx_q.as_mut_ptr(), s_i, qb_dim, idxq_dim) }, "b_dsa_s2")?;
+                    check(unsafe { glm5_kernels::glm5_mla_absorb_q(cublas.raw, sc.q_b.as_ptr(), dsa.kv_b_proj.as_ptr(), sc.q_abs.as_mut_ptr(), s_i, dsa_h, qk_dim, v_dim, kv_rank) }, "b_dsa_abs")?;
+
+                    let mut tok_off = 0usize;
+                    for (ui, sl) in slices.iter().enumerate() {
+                        let su_i = sl.s as i32;
+                        let d_past = unsafe { sc.d_step_params.as_i32_ptr().add(ui * 2) };
+                        let LayerState::Dsa(dst) = &mut all_slot_states[sl.slot_id][li] else {
+                            return Err("batch DSA state mismatch".to_string());
+                        };
+                        let kva_u = unsafe { (sc.kv_a_norm.as_ptr() as *const u8).add(tok_off * (kv_rank as usize) * 2) as *const c_void };
+                        let ik_u = unsafe { (sc.idx_k.as_ptr() as *const u8).add(tok_off * (id as usize) * 2) as *const c_void };
+                        let ig_u = unsafe { (sc.idx_gate.as_ptr() as *const u8).add(tok_off * (id as usize) * 2) as *const c_void };
+                        let iq_u = unsafe { (sc.idx_q.as_ptr() as *const u8).add(tok_off * (idxq_dim as usize) * 2) as *const c_void };
+                        let iw_u = unsafe { (sc.idx_w.as_ptr() as *const u8).add(tok_off * (ih as usize) * 2) as *const c_void };
+                        let tk_u = unsafe { sc.topk_idx_dsa.as_i32_mut_ptr().add(tok_off * (topk_w as usize)) };
+                        let qa_u = unsafe { (sc.q_abs.as_ptr() as *const u8).add(tok_off * (dsa_h as usize) * (kv_rank as usize) * 2) as *const c_void };
+                        let lo_u = unsafe { (sc.latent_out.as_mut_ptr() as *mut u8).add(tok_off * (dsa_h as usize) * (kv_rank as usize) * 2) as *mut c_void };
+
+                        check(unsafe { glm5_kernels::glm5_dsa_append_caches_d(dst.kv_cache.as_mut_ptr(), dst.idx_k_cache.as_mut_ptr(), dst.idx_gate_cache.as_mut_ptr(), kva_u, ik_u, ig_u, d_past, su_i, kv_rank, id) }, "b_dsa_app")?;
+                        check(unsafe { glm5_kernels::glm5_dsa_compress_pools_d(dst.idx_k_cache.as_ptr(), dst.idx_gate_cache.as_ptr(), dsa.idx_compress_ape.as_ptr(), dst.pool_keys_cache.as_mut_ptr(), d_past, su_i, kpool, id) }, "b_dsa_cmp")?;
+                        check(unsafe { glm5_kernels::glm5_dsa_indexer_topk_d(iq_u, iw_u, dst.pool_keys_cache.as_ptr(), tk_u, su_i, d_past, ih, id, kpool, tc.index_topk as i32) }, "b_dsa_idx")?;
+                        check(unsafe { glm5_kernels::glm5_mla_sparse_attn(qa_u, dst.kv_cache.as_ptr(), tk_u, lo_u, su_i, dsa_h, kv_rank, topk_w, dsa_scale) }, "b_dsa_mla")?;
+                        tok_off += sl.s;
+                    }
+
+                    check(unsafe { glm5_kernels::glm5_mla_unabsorb_v(cublas.raw, sc.latent_out.as_ptr(), dsa.kv_b_proj.as_ptr(), sc.dsa_attn_out.as_mut_ptr(), s_i, dsa_h, qk_dim, v_dim, kv_rank) }, "b_dsa_unabs")?;
+                    check(unsafe { glm5_kernels::glm5_linear_bf16(cublas.raw, sc.dsa_attn_out.as_ptr(), dsa.o_proj.as_ptr(), sc.sublayer_out.as_mut_ptr(), s_i, d_i, dsa_h * v_dim) }, "b_dsa_o")?;
+                }
+            }
+
+            // 3. Batched mHC combine + FFN mHC pre + post-attn layernorm
+            check(unsafe { glm5_kernels::glm5_mhc_combine(sc.streams_a.as_ptr(), sc.sublayer_out.as_ptr(), sc.mhc_post_f32.as_f32_ptr(), sc.mhc_comb_f32.as_f32_ptr(), sc.streams_b.as_mut_ptr(), s_i, h_i, d_i) }, "b_mhc_ca")?;
+            check(unsafe {
+                glm5_kernels::glm5_mhc_pre(
+                    sc.streams_b.as_ptr(), lw.ffn_hc.fn_w.as_ptr(),
+                    lw.ffn_hc.base.as_f32_ptr(), lw.ffn_hc.scale.as_f32_ptr(),
+                    sc.mhc_flat_f32.as_f32_mut_ptr(), sc.mhc_mix_f32.as_f32_mut_ptr(),
+                    sc.mhc_post_f32.as_f32_mut_ptr(), sc.mhc_comb_f32.as_f32_mut_ptr(),
+                    sc.collapsed.as_mut_ptr(), s_i, h_i, d_i, tc.rms_norm_eps, tc.hc_eps, tc.hc_sinkhorn_iters as i32,
+                )
+            }, "b_mhc_pre_f")?;
+            check(unsafe { glm5_kernels::glm5_rmsnorm_bf16(sc.collapsed.as_ptr(), lw.post_attention_layernorm.as_ptr(), sc.normed.as_mut_ptr(), s_i, d_i, tc.rms_norm_eps) }, "b_post_ln")?;
+
+            // 4. Batched Dense MLP or Routed+Overlapped-Shared MoE (100% shared weights across users!)
+            match &lw.mlp {
+                MlpWeights::Dense(mlp) => {
+                    run_dense_mlp_forward(mlp, cublas, sc, tc, &sc.normed, &sc.sublayer_out, total_s, tc.intermediate_size)?;
+                }
+                MlpWeights::Moe(moe) => {
+                    run_moe_forward_ov(
+                        moe, cublas, sc, tc, &sc.normed, &sc.sublayer_out, total_s,
+                        lw.layer_idx, lw.dev as usize, 0, Phase::Decode, Some(&overlap), None,
+                    )?;
+                }
+            }
+
+            check(unsafe { glm5_kernels::glm5_mhc_combine(sc.streams_b.as_ptr(), sc.sublayer_out.as_ptr(), sc.mhc_post_f32.as_f32_ptr(), sc.mhc_comb_f32.as_f32_ptr(), sc.streams_a.as_mut_ptr(), s_i, h_i, d_i) }, "b_mhc_cf")?;
+            if capture_aux {
+                if let Some(taps) = tap_layers_0based {
+                    if taps.contains(&lw.layer_idx) {
+                        check(unsafe {
+                            glm5_kernels::glm5_mhc_head_mean_bf16(
+                                sc.streams_a.as_ptr(),
+                                sc.aux_slots[local_tap_slot].as_mut_ptr(),
+                                s_i, h_i, d_i,
+                            )
+                        }, "b_aux_mean")?;
+                        local_tap_slot += 1;
+                    }
+                }
+            }
+        }
+
+        if is_last_stage {
+            check(unsafe { glm5_kernels::glm5_mhc_head_mean_bf16(sc.streams_a.as_ptr(), sc.collapsed.as_mut_ptr(), s_i, h_i, d_i) }, "b_head_mean")?;
+            check(unsafe { glm5_kernels::glm5_rmsnorm_bf16(sc.collapsed.as_ptr(), st.final_norm.as_ref().unwrap().as_ptr(), sc.normed.as_mut_ptr(), s_i, d_i, tc.rms_norm_eps) }, "b_final_norm")?;
+            let d_logits = st.d_logits.as_ref().unwrap();
+            let d_argmax = st.d_argmax_ids.as_ref().unwrap();
+            check(unsafe {
+                glm5_kernels::glm5_linear_bf16_to_f32(
+                    cublas.raw, sc.normed.as_ptr(), st.lm_head.as_ref().unwrap().as_ptr(),
+                    d_logits.as_f32_mut_ptr(), s_i, tc.vocab_size as i32, d_i,
+                )
+            }, "b_lm_head")?;
+            check(unsafe {
+                glm5_kernels::glm5_argmax_batch_f32_dev(
+                    d_logits.as_f32_ptr(), s_i, tc.vocab_size as i32, d_argmax.as_i32_mut_ptr(),
+                )
+            }, "b_argmax")?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_stage_body(
+        &self,
+        stage_idx: usize,
+        stage_states: &mut [LayerState],
+        s: usize,
+        speculative_mode: bool,
+        capture_aux: bool,
+        include_head_argmax: Option<usize>,
+        step_id: u64,
+        phase: Phase,
+        profiler: Option<&mut Profiler>,
+    ) -> Result<(), String> {
+        let taps = self.dflash2.as_ref().map(|d| d.tap_layers_0based.as_slice());
+        Self::run_stage_body_raw(
+            &self.stages[stage_idx],
+            stage_idx == 0,
+            stage_idx + 1 == self.stages.len(),
+            &self.config.text_config,
+            taps,
+            stage_states,
+            s,
+            speculative_mode,
+            capture_aux,
+            include_head_argmax,
+            step_id,
+            phase,
+            None,
+            profiler,
+        )
+    }
+
+    /// Copy all captured local aux slots on `stage_idx` in 1 contiguous transfer per tap to GPU 3 `df_cache.aux_tap_bufs`.
+    fn transfer_stage_aux_taps(&self, stage_idx: usize, s: usize, df_cache: Option<&DFlash2Cache>) -> Result<(), String> {
+        let (df, dfc) = match (&self.dflash2, df_cache) {
+            (Some(d), Some(c)) => (d, c),
+            _ => return Ok(()),
+        };
+        let st = &self.stages[stage_idx];
+        let tap_bytes = s * self.config.text_config.hidden_size * 2;
+        let mut local_slot = 0usize;
+        for lw in &st.layers {
+            if let Some(global_tap_idx) = df.tap_layers_0based.iter().position(|&t| t == lw.layer_idx) {
+                copy_between_devices(&dfc.aux_tap_bufs[global_tap_idx], &st.scratch.aux_slots[local_slot], tap_bytes)?;
+                local_slot += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Internal pipeline forward for a single chunk `tokens` (len <= max_chunk_tokens).
+    /// Automatically uses captured per-GPU CUDA Graphs for `S=1` greedy decode and `S=8` DFlash2 verify when profiler is off!
+    #[allow(clippy::too_many_arguments)]
+    fn forward_chunk_pipeline(
+        &self,
+        tokens: &[i32],
+        cache: &mut SeqCache,
+        df_cache: Option<&DFlash2Cache>,
+        step_id: u64,
+        phase: Phase,
+        speculative_mode: bool,
+        capture_aux: bool,
+        include_head_argmax: Option<usize>,
+        mut profiler: Option<&mut Profiler>,
+    ) -> Result<(), String> {
+        let tc = &self.config.text_config;
+        let s = tokens.len();
+        if !speculative_mode && cache.pending_accept > 0 {
+            self.flush_pending_kda(cache)?;
+        }
+        let past_len = cache.seq_len;
+        if past_len + s > cache.max_seq {
+            return Err(format!("KV cache overflow: {} + {} > {}", past_len, s, cache.max_seq));
+        }
+
+        let prof_on = profiler.as_ref().map(|p| p.is_enabled()).unwrap_or(false);
+        let use_graph_s1 = !prof_on && !speculative_mode && !capture_aux && s == 1 && include_head_argmax == Some(1);
+        let spec_slot = if !prof_on && speculative_mode && capture_aux && include_head_argmax == Some(s) {
+            match s {
+                4 => Some(0usize),
+                6 => Some(1usize),
+                8 => Some(2usize),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let params: [i32; 2] = [past_len as i32, if speculative_mode { cache.pending_accept as i32 } else { 0 }];
+        let p_bytes = unsafe { std::slice::from_raw_parts(params.as_ptr() as *const u8, 8) };
+        let tok_bytes = unsafe { std::slice::from_raw_parts(tokens.as_ptr() as *const u8, s * 4) };
+        let stream_bytes = s * tc.hc_mult * tc.hidden_size * 2;
+
+        // Capture CUDA Graphs on step 1 (after 1 eager warmup step has already initialized cuBLAS workspaces!)
+        if use_graph_s1 && cache.warmed_s1 && cache.graphs_s1.is_none() {
+            let mut graphs = Vec::with_capacity(self.stages.len());
+            for stage_idx in 0..self.stages.len() {
+                let st = &self.stages[stage_idx];
+                let g = capture_graph(&st.stream, || {
+                    self.run_stage_body(stage_idx, &mut cache.stage_states[stage_idx], 1, false, false, Some(1), 0, Phase::Decode, None)
+                })?;
+                graphs.push(g);
+            }
+            cache.graphs_s1 = Some(graphs);
+        }
+        if let Some(si) = spec_slot {
+            if cache.warmed_spec[si] && cache.graphs_spec[si].is_none() {
+                let mut graphs = Vec::with_capacity(self.stages.len());
+                for stage_idx in 0..self.stages.len() {
+                    let st = &self.stages[stage_idx];
+                    let g = capture_graph(&st.stream, || {
+                        self.run_stage_body(stage_idx, &mut cache.stage_states[stage_idx], s, true, true, Some(s), 0, Phase::Decode, None)
+                    })?;
+                    graphs.push(g);
+                }
+                cache.graphs_spec[si] = Some(graphs);
+            }
+        }
+
+        for stage_idx in 0..self.stages.len() {
+            let st = &self.stages[stage_idx];
+            st.stream.activate()?;
+            if stage_idx == 0 {
+                st.d_tokens.as_ref().unwrap().copy_from_host_async(tok_bytes)?;
+            }
+            st.scratch.d_step_params.copy_from_host_async(p_bytes)?;
+
+            if use_graph_s1 && cache.graphs_s1.is_some() {
+                cache.graphs_s1.as_ref().unwrap()[stage_idx].launch(&st.stream)?;
+            } else if let Some(si) = spec_slot.filter(|&si| cache.graphs_spec[si].is_some()) {
+                cache.graphs_spec[si].as_ref().unwrap()[stage_idx].launch(&st.stream)?;
+            } else {
+                self.run_stage_body(
+                    stage_idx,
+                    &mut cache.stage_states[stage_idx],
+                    s,
+                    speculative_mode,
+                    capture_aux,
+                    include_head_argmax,
+                    step_id,
+                    phase,
+                    profiler.as_deref_mut(),
+                )?;
+            }
+            st.stream.sync()?;
+
+            if capture_aux {
+                self.transfer_stage_aux_taps(stage_idx, s, df_cache)?;
+            }
+
+            if stage_idx + 1 < self.stages.len() {
+                let next_st = &self.stages[stage_idx + 1];
+                let t_xfer = Instant::now();
+                copy_between_devices(&next_st.scratch.streams_a, &st.scratch.streams_a, stream_bytes)?;
+                if let Some(prof) = profiler.as_deref_mut() {
+                    if prof.is_enabled() {
+                        if prof.level() == ProfilerLevel::Trace {
+                            sync_device()?;
+                        }
+                        prof.record_stage_transfer(step_id, st.dev as usize, next_st.dev as usize, stream_bytes as u64, t_xfer.elapsed().as_nanos() as u64, 0);
+                    }
+                }
+            }
+        }
+
+        if use_graph_s1 { cache.warmed_s1 = true; }
+        if let Some(si) = spec_slot { cache.warmed_spec[si] = true; }
+        if !speculative_mode {
+            cache.seq_len += s;
+        } else {
+            cache.pending_accept = 0;
+        }
+        Ok(())
+    }
+
+    /// Standard non-speculative forward returning full FP32 logits [vocab_size] for the LAST token.
+    pub fn forward_tokens(
+        &self,
+        tokens: &[i32],
+        cache: &mut SeqCache,
+        step_id: u64,
+        phase: Phase,
+        mut profiler: Option<&mut Profiler>,
+    ) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() { return Err("empty tokens".to_string()); }
+        let tc = &self.config.text_config;
+        let mut last_logits = Vec::new();
+
+        for (ci, chunk) in tokens.chunks(self.max_chunk_tokens).enumerate() {
+            let s = chunk.len();
+            let is_last = (ci + 1) * self.max_chunk_tokens >= tokens.len();
+            self.forward_chunk_pipeline(chunk, cache, None, step_id, phase, false, false, None, profiler.as_deref_mut())?;
+            if is_last {
+                let last_st = self.stages.last().unwrap();
+                last_st.stream.activate()?;
+                let last_tok_ptr = unsafe { (last_st.scratch.normed.as_ptr() as *const u8).add((s - 1) * tc.hidden_size * 2) as *const c_void };
+                let d_logits = last_st.d_logits.as_ref().unwrap();
+                check(unsafe {
+                    glm5_kernels::glm5_linear_bf16_to_f32(
+                        last_st.cublas.raw, last_tok_ptr, last_st.lm_head.as_ref().unwrap().as_ptr(),
+                        d_logits.as_f32_mut_ptr(), 1, tc.vocab_size as i32, tc.hidden_size as i32,
+                    )
+                }, "lm_head")?;
+                last_logits = vec![0.0f32; tc.vocab_size];
+                let lb = unsafe { std::slice::from_raw_parts_mut(last_logits.as_mut_ptr() as *mut u8, tc.vocab_size * 4) };
+                d_logits.copy_to_host_async(lb)?;
+                last_st.stream.sync()?;
+            }
+        }
+        Ok(last_logits)
+    }
+
+    /// Fast GPU-argmax greedy forward (uses CUDA Graphs for S=1 decode!).
+    pub fn forward_tokens_greedy(
+        &self,
+        tokens: &[i32],
+        cache: &mut SeqCache,
+        mut dflash_cache: Option<&mut DFlash2Cache>,
+        step_id: u64,
+        phase: Phase,
+        mut profiler: Option<&mut Profiler>,
+    ) -> Result<i32, String> {
+        if tokens.is_empty() { return Err("empty tokens".to_string()); }
+        let capture_aux = dflash_cache.is_some() && self.dflash2.is_some();
+        let mut next_tok = 0i32;
+
+        let total_len = tokens.len();
+        for (ci, chunk) in tokens.chunks(self.max_chunk_tokens).enumerate() {
+            let s = chunk.len();
+            let chunk_end = ci * self.max_chunk_tokens + s;
+            let is_last = chunk_end >= total_len;
+            let head_opt = if is_last { Some(1) } else { None };
+            // DFlash2 only attends to the last `sliding_window` (2048) tokens -> skip aux taps on earlier chunks!
+            let need_aux = capture_aux && match &self.dflash2 {
+                Some(df) => chunk_end + df.cfg.sliding_window >= total_len,
+                None => false,
+            };
+            self.forward_chunk_pipeline(chunk, cache, dflash_cache.as_deref(), step_id, phase, false, need_aux, head_opt, profiler.as_deref_mut())?;
+            if let (Some(ref df), Some(df_c)) = (&self.dflash2, dflash_cache.as_deref_mut()) {
+                if need_aux {
+                    let last_st = self.stages.last().unwrap();
+                    df.pack_and_ingest_context_kv(&last_st.stream, &last_st.cublas, df_c, s)?;
+                    last_st.stream.sync()?;
+                } else {
+                    df_c.ctx_len += s;
+                }
+            }
+            if is_last {
+                let last_st = self.stages.last().unwrap();
+                last_st.stream.activate()?;
+                let out_b = unsafe { std::slice::from_raw_parts_mut(&mut next_tok as *mut i32 as *mut u8, 4) };
+                last_st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(out_b)?;
+                last_st.stream.sync()?;
+            }
+        }
+        Ok(next_tok)
+    }
+
+    /// Execute ONE DFlash2 speculative step (CUDA-Graphed draft + CUDA-Graphed 4-GPU Marlin verify!):
+    /// Returns `(emitted_tokens, accepted_draft_count)`.
+    pub fn step_dflash2_greedy(
+        &self,
+        anchor_token: i32,
+        cache: &mut SeqCache,
+        df_cache: &mut DFlash2Cache,
+        step_id: u64,
+        mut profiler: Option<&mut Profiler>,
+    ) -> Result<(Vec<i32>, usize), String> {
+        let df = self.dflash2.as_ref().ok_or("DFlash2 model not loaded")?;
+        let last_st = self.stages.last().unwrap();
+
+        // 1. Draft 7 candidate tokens on GPU 3 (1 CUDA Graph launch!)
+        let drafts = df.draft_block(&last_st.stream, &last_st.cublas, last_st.lm_head.as_ref().unwrap(), df_cache, anchor_token)?;
+        // Adaptive lossless verification depth S in {4, 6, 8} based on EMA acceptance!
+        // Cuts unique active MoE experts in half on low-acceptance prose while staying at S=8 on code/structured!
+        let k_ver = if cache.ema_accept < 1.6 {
+            3usize
+        } else if cache.ema_accept < 3.0 {
+            5usize
+        } else {
+            drafts.len().min(7)
+        };
+        let b = k_ver + 1;
+        let mut verify_block = Vec::with_capacity(b);
+        verify_block.push(anchor_token);
+        verify_block.extend_from_slice(&drafts[..k_ver]);
+
+        // 2. Target parallel verification on B in {4, 6, 8} tokens (4 CUDA Graph launches incl. lm_head + argmax!)
+        self.forward_chunk_pipeline(&verify_block, cache, Some(df_cache), step_id, Phase::Decode, true, true, Some(b), profiler.as_deref_mut())?;
+
+        // 3. Copy just 4*B bytes (4..8 greedy token IDs) from GPU 3 to host!
+        let mut target_preds = vec![0i32; b];
+        last_st.stream.activate()?;
+        let pred_bytes = unsafe { std::slice::from_raw_parts_mut(target_preds.as_mut_ptr() as *mut u8, b * 4) };
+        last_st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(pred_bytes)?;
+        last_st.stream.sync()?;
+
+        // 4. Lossless greedy verification
+        let mut accepted_drafts = 0usize;
+        let mut emitted = Vec::with_capacity(b);
+        for i in 0..k_ver {
+            if target_preds[i] == drafts[i] {
+                emitted.push(drafts[i]);
+                accepted_drafts += 1;
+            } else {
+                emitted.push(target_preds[i]);
+                break;
+            }
+        }
+        if accepted_drafts == k_ver {
+            emitted.push(target_preds[k_ver]);
+        }
+
+        // Update adaptive depth EMA (fast step-up when hitting full block acceptance!)
+        if accepted_drafts == k_ver && k_ver < 7 {
+            cache.ema_accept = (cache.ema_accept + 2.5).min(7.0);
+        } else {
+            cache.ema_accept = 0.70 * cache.ema_accept + 0.30 * (accepted_drafts as f32);
+        }
+
+        // 5. Commit exact state with ZERO KDA GPU copies! (KDA conv+recurrent commits lazily inside next step's CUDA Graph!)
+        let accept_len = accepted_drafts + 1;
+        cache.seq_len += accept_len;
+        cache.pending_accept = accept_len;
+
+        // 6. Pack & ingest only the `accept_len` accepted target aux hidden states on GPU 3!
+        df.pack_and_ingest_context_kv(&last_st.stream, &last_st.cublas, df_cache, accept_len)?;
+        last_st.stream.sync()?;
+
+        Ok((emitted, accepted_drafts))
+    }
+}
+
+pub fn sample_token(logits: &[f32], temperature: f32, top_p: f32) -> i32 {
+    if temperature <= 1e-5 {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_v { best_v = v; best_i = i; }
+        }
+        return best_i as i32;
+    }
+    let inv_t = 1.0 / temperature;
+    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut probs: Vec<(usize, f32)> = logits.iter().enumerate().map(|(i, &v)| (i, ((v - max_l) * inv_t).exp())).collect();
+    let sum: f32 = probs.iter().map(|x| x.1).sum();
+    for x in &mut probs { x.1 /= sum; }
+    probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    let mut cum = 0.0f32;
+    let mut cutoff = probs.len();
+    for (idx, &(_, p)) in probs.iter().enumerate() {
+        cum += p;
+        if cum >= top_p { cutoff = idx + 1; break; }
+    }
+    let slice = &probs[..cutoff];
+    let norm: f32 = slice.iter().map(|x| x.1).sum();
+    let mut rng = rand::thread_rng();
+    let r: f32 = rng.gen::<f32>() * norm;
+    let mut acc = 0.0f32;
+    for &(tok, p) in slice {
+        acc += p;
+        if acc >= r { return tok as i32; }
+    }
+    slice.last().map(|x| x.0 as i32).unwrap_or(0)
+}

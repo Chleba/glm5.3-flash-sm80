@@ -1,0 +1,5 @@
+cargo:rerun-if-env-changed=CUDA_HOME
+cargo:rerun-if-env-changed=CUDA_PATH
+cargo:rustc-link-arg=-Wl,-rpath,/usr/local/cuda-13.2/lib64
+cargo:rustc-link-arg=-Wl,-rpath,/usr/local/cuda-13.2/targets/x86_64-linux/lib
+cargo:rustc-link-arg=-Wl,-rpath,/usr/local/cuda/lib64

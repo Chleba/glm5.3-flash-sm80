@@ -1,0 +1,16 @@
+[package]
+name = "glm53f-sm80"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glm5-engine = { path = "../engine" }
+glm5-kernels = { path = "../kernels" }
+glm5-profiler = { path = "../profiler" }
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+axum = "0.7"
+tokio-stream = "0.1"
+uuid = { version = "1", features = ["v4"] }

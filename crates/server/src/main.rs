@@ -1,0 +1,1046 @@
+use axum::{
+    extract::{DefaultBodyLimit, State},
+    http::StatusCode,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        Html, IntoResponse, Response,
+    },
+    routing::{get, post},
+    Json, Router,
+};
+use clap::{Parser, Subcommand};
+use glm5_engine::chat::{
+    extract_tool_arg_types, format_chat_prompt, format_chat_prompt_full,
+    format_chat_prompt_multimodal, parse_tool_calls, split_reasoning, ChatMessage, Glm5Tokenizer,
+    StreamEvent, StreamToolParser,
+};
+use glm5_engine::dflash2::DFlash2Cache;
+use glm5_engine::gates::run_all_kernel_gates;
+use glm5_engine::model::{sample_token, Glm5Engine, SeqCache};
+use glm5_engine::pipeline::PipelineEngine;
+use glm5_profiler::{Phase, Profiler, ProfilerLevel};
+use serde::{Deserialize, Serialize};
+use std::convert::Infallible;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, Semaphore};
+use tokio_stream::wrappers::ReceiverStream;
+
+#[derive(Parser)]
+#[command(name = "glm53f-sm80", about = "Native SM80 Ampere Inference Engine for GLM-5.3-Flash")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run Stage 2 CPU reference oracle vs Stage 3 native SM80 CUDA gates + Stage 5 synthetic fixture
+    VerifyGates {
+        #[arg(long, env = "GLM5_MODEL_DIR", default_value = "./models/GLM-5.3-Flash-W4A16-MTP")]
+        model_dir: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        device: i32,
+        #[arg(long, default_value = "./evidence/kernel-gates.json")]
+        out: PathBuf,
+    },
+    /// Generate text on 4x CMP 170HX from CLI with optional DFlash2 speculation and profiler export
+    Generate {
+        #[arg(long, env = "GLM5_MODEL_DIR", default_value = "./models/GLM-5.3-Flash-W4A16-MTP")]
+        model_dir: PathBuf,
+        #[arg(long, env = "GLM5_DFLASH2_DIR", default_value = "./models/GLM-5.3-Flash-DFlash2")]
+        dflash2_dir: PathBuf,
+        #[arg(long, default_value_t = false)]
+        no_dflash2: bool,
+        #[arg(long, default_value_t = false)]
+        no_vision: bool,
+        /// Optional image path(s) or data URI(s) for multimodal generation (implies --chat)
+        #[arg(long = "image")]
+        images: Vec<String>,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long, default_value_t = false)]
+        chat: bool,
+        #[arg(long, default_value_t = false)]
+        thinking: bool,
+        #[arg(long, default_value_t = 128)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long, default_value_t = 0.95)]
+        top_p: f32,
+        #[arg(long, default_value_t = 4096)]
+        max_seq_len: usize,
+        #[arg(long, default_value = "off")]
+        profiler: String,
+        #[arg(long)]
+        report_html: Option<PathBuf>,
+        #[arg(long)]
+        report_jsonl: Option<PathBuf>,
+    },
+    /// Run matched benchmark: Spec-Off (Off vs Counters) + DFlash2 K=7 lossless parity & tok/s (prose + code)
+    Bench {
+        #[arg(long, env = "GLM5_MODEL_DIR", default_value = "./models/GLM-5.3-Flash-W4A16-MTP")]
+        model_dir: PathBuf,
+        #[arg(long, env = "GLM5_DFLASH2_DIR", default_value = "./models/GLM-5.3-Flash-DFlash2")]
+        dflash2_dir: PathBuf,
+        #[arg(long, default_value_t = false)]
+        no_dflash2: bool,
+        #[arg(long, default_value_t = 128)]
+        decode_tokens: usize,
+        #[arg(long, default_value_t = 4096)]
+        max_seq_len: usize,
+        #[arg(long, default_value = "./evidence/bench-report.json")]
+        out: PathBuf,
+        #[arg(long, default_value = "./evidence/profiler-dashboard.html")]
+        html_out: PathBuf,
+        #[arg(long, default_value = "./evidence/profiler-trace.jsonl")]
+        jsonl_out: PathBuf,
+    },
+    /// Start OpenAI-compatible HTTP server on 4x CMP 170HX (with optional DFlash2 acceleration)
+    Serve {
+        #[arg(long, env = "GLM5_MODEL_DIR", default_value = "./models/GLM-5.3-Flash-W4A16-MTP")]
+        model_dir: PathBuf,
+        #[arg(long, env = "GLM5_DFLASH2_DIR", default_value = "./models/GLM-5.3-Flash-DFlash2")]
+        dflash2_dir: PathBuf,
+        #[arg(long, default_value_t = false)]
+        no_dflash2: bool,
+        /// Disable loading the 1.05 GiB BF16 vision encoder on GPU 0 (text-only mode)
+        #[arg(long, default_value_t = false)]
+        no_vision: bool,
+        #[arg(long, default_value = "0.0.0.0")]
+        host: String,
+        #[arg(long, default_value_t = 8000)]
+        port: u16,
+        #[arg(long, default_value = "glm-5.3-flash")]
+        served_model_name: String,
+        /// Maximum context length per slot (0 = auto-size to fill VRAM via --gpu-memory-utilization, up to 1M+)
+        #[arg(long, default_value_t = 0)]
+        max_seq_len: usize,
+        /// Target fraction of total GPU HBM to allocate for weights + KV cache (e.g. 0.90)
+        #[arg(long, default_value_t = 0.90)]
+        gpu_memory_utilization: f64,
+        /// Maximum simultaneous in-flight sequences across the 4-GPU pipeline
+        #[arg(long, default_value_t = 4)]
+        max_num_seqs: usize,
+        /// Prefill micro-batch chunk size (2048 maximizes Marlin32 MoE + Chunkwise TC KDA across all 4 GPUs!)
+        #[arg(long, default_value_t = 2048)]
+        max_chunk_tokens: usize,
+        #[arg(long, default_value = "off")]
+        profiler: String,
+    },
+}
+
+fn resolve_dflash2_dir(model_dir: &std::path::Path, dflash2_dir: &std::path::Path, no_dflash2: bool) -> Option<PathBuf> {
+    if no_dflash2 {
+        return None;
+    }
+    if dflash2_dir.join("model.safetensors").is_file() {
+        return Some(dflash2_dir.to_path_buf());
+    }
+    if let Some(parent) = model_dir.parent() {
+        let sibling = parent.join("GLM-5.3-Flash-DFlash2");
+        if sibling.join("model.safetensors").is_file() {
+            return Some(sibling);
+        }
+    }
+    None
+}
+
+fn unix_ts() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() { return 0.0; }
+    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+#[derive(Clone)]
+struct ServerState {
+    pipeline: Arc<PipelineEngine>,
+    tokenizer: Arc<Glm5Tokenizer>,
+    profiler: Arc<Mutex<Profiler>>,
+    admission: Arc<Semaphore>,
+    served_model_name: String,
+    max_seq_len: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionReq {
+    #[serde(default)] model: Option<String>,
+    messages: Vec<ChatMessage>,
+    #[serde(default)] tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)] tool_choice: Option<serde_json::Value>,
+    #[serde(default, rename = "parallel_tool_calls")] _parallel_tool_calls: Option<bool>,
+    #[serde(default = "default_max_tokens")] max_tokens: usize,
+    #[serde(default)] max_completion_tokens: Option<usize>,
+    #[serde(default = "default_temp")] temperature: f32,
+    #[serde(default = "default_top_p")] top_p: f32,
+    #[serde(default)] stream: bool,
+    #[serde(default, rename = "stream_options")] _stream_options: Option<serde_json::Value>,
+    #[serde(default)] reasoning_effort: Option<String>,
+    #[serde(default = "default_true")] enable_thinking: bool,
+    #[serde(default)] mtp: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompletionReq {
+    #[serde(default)] model: Option<String>,
+    prompt: String,
+    #[serde(default = "default_max_tokens")] max_tokens: usize,
+    #[serde(default = "default_temp")] temperature: f32,
+    #[serde(default = "default_top_p")] top_p: f32,
+    #[serde(default)] stream: bool,
+    #[serde(default)] mtp: Option<serde_json::Value>,
+}
+
+fn default_max_tokens() -> usize { 256 }
+fn default_temp() -> f32 { 0.0 }
+fn default_top_p() -> f32 { 0.95 }
+fn default_true() -> bool { true }
+
+#[derive(Serialize)]
+struct ErrorResp { error: ErrorBody }
+#[derive(Serialize)]
+struct ErrorBody { message: String, #[serde(rename = "type")] err_type: String }
+
+fn err_response(code: StatusCode, msg: impl Into<String>) -> Response {
+    (code, Json(ErrorResp { error: ErrorBody { message: msg.into(), err_type: "invalid_request_error".to_string() } })).into_response()
+}
+
+async fn health_handler() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok", "engine": "glm53f-sm80-native-rust-cuda" }))
+}
+
+async fn models_handler(State(st): State<ServerState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "object": "list",
+        "data": [{
+            "id": st.served_model_name,
+            "object": "model",
+            "created": unix_ts(),
+            "owned_by": "glm53f-sm80",
+            "max_model_len": st.max_seq_len,
+            "max_num_seqs": st.pipeline.num_slots,
+            "total_kv_tokens": st.pipeline.total_kv_tokens,
+            "dflash2_enabled": st.pipeline.has_dflash2,
+            "vision_enabled": st.pipeline.vision_cfg.is_some(),
+            "tool_calling_enabled": true,
+            "prefix_caching_enabled": true
+        }]
+    }))
+}
+
+async fn profiler_summary_handler(State(st): State<ServerState>) -> Json<serde_json::Value> {
+    let prof = st.profiler.lock().unwrap();
+    Json(serde_json::to_value(prof.summarize()).unwrap_or_default())
+}
+
+async fn profiler_dashboard_handler(State(st): State<ServerState>) -> Result<Html<String>, Response> {
+    let tmp = PathBuf::from("/tmp/glm53f_sm80_live_dashboard.html");
+    {
+        let prof = st.profiler.lock().unwrap();
+        prof.export_html_dashboard(&tmp).map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    let html = fs::read_to_string(&tmp).map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Html(html))
+}
+
+/// Unified generation helper: uses DFlash2 K=7 lossless speculation when greedy & DFlash2 is loaded,
+/// GPU-argmax fast path when greedy without DFlash2, or full sampling when temperature > 0.
+fn generate_tokens_sync<F>(
+    engine: &Glm5Engine,
+    tok: &Glm5Tokenizer,
+    cache: &mut SeqCache,
+    mut df_cache: Option<&mut DFlash2Cache>,
+    prof: &mut Profiler,
+    prompt_ids: &[i32],
+    max_new: usize,
+    temperature: f32,
+    top_p: f32,
+    mut on_new_tokens: F,
+) -> Result<(Vec<i32>, &'static str, f64, usize, usize), String>
+where
+    F: FnMut(&[i32]) -> bool,
+{
+    cache.reset()?;
+    let use_dflash = temperature <= 1e-5 && engine.dflash2.is_some() && df_cache.is_some();
+    if let Some(ref mut dfc) = df_cache {
+        dfc.reset();
+    }
+
+    let t_pre = Instant::now();
+    let mut gen_ids = Vec::with_capacity(max_new);
+    let mut finish_reason = "length";
+    let mut spec_steps = 0usize;
+    let mut total_accepted_drafts = 0usize;
+
+    if use_dflash {
+        let dfc = df_cache.unwrap();
+        let first_tok = engine.forward_tokens_greedy(prompt_ids, cache, Some(dfc), 0, Phase::Prefill, Some(prof))?;
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+        if tok.is_eos(first_tok) {
+            return Ok((gen_ids, "stop", prefill_ms, 0, 0));
+        }
+        gen_ids.push(first_tok);
+        if !on_new_tokens(&[first_tok]) {
+            return Ok((gen_ids, "stop", prefill_ms, 0, 0));
+        }
+
+        let mut anchor = first_tok;
+        while gen_ids.len() < max_new {
+            spec_steps += 1;
+            let (emitted, acc) = engine.step_dflash2_greedy(anchor, cache, dfc, spec_steps as u64, Some(prof))?;
+            total_accepted_drafts += acc;
+
+            let mut chunk_emit = Vec::new();
+            let mut hit_stop = false;
+            for &t in &emitted {
+                if tok.is_eos(t) {
+                    finish_reason = "stop";
+                    hit_stop = true;
+                    break;
+                }
+                gen_ids.push(t);
+                chunk_emit.push(t);
+                if gen_ids.len() >= max_new {
+                    hit_stop = true;
+                    break;
+                }
+            }
+            if !chunk_emit.is_empty() && !on_new_tokens(&chunk_emit) {
+                break;
+            }
+            if hit_stop {
+                break;
+            }
+            anchor = *emitted.last().unwrap();
+        }
+        Ok((gen_ids, finish_reason, prefill_ms, spec_steps, total_accepted_drafts))
+    } else if temperature <= 1e-5 {
+        // Greedy fast path (GPU argmax, zero 619 KiB D2H logits copy)
+        let mut next_tok = engine.forward_tokens_greedy(prompt_ids, cache, None, 0, Phase::Prefill, Some(prof))?;
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+        for step in 0..max_new {
+            if tok.is_eos(next_tok) {
+                finish_reason = "stop";
+                break;
+            }
+            gen_ids.push(next_tok);
+            if !on_new_tokens(&[next_tok]) {
+                break;
+            }
+            if step + 1 < max_new {
+                next_tok = engine.forward_tokens_greedy(&[next_tok], cache, None, (step + 1) as u64, Phase::Decode, Some(prof))?;
+            }
+        }
+        Ok((gen_ids, finish_reason, prefill_ms, 0, 0))
+    } else {
+        // Sampling path
+        let mut logits = engine.forward_tokens(prompt_ids, cache, 0, Phase::Prefill, Some(prof))?;
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+        for step in 0..max_new {
+            let next_tok = sample_token(&logits, temperature, top_p);
+            if tok.is_eos(next_tok) {
+                finish_reason = "stop";
+                break;
+            }
+            gen_ids.push(next_tok);
+            if !on_new_tokens(&[next_tok]) {
+                break;
+            }
+            if step + 1 < max_new {
+                logits = engine.forward_tokens(&[next_tok], cache, (step + 1) as u64, Phase::Decode, Some(prof))?;
+            }
+        }
+        Ok((gen_ids, finish_reason, prefill_ms, 0, 0))
+    }
+}
+
+async fn chat_completions_handler(State(st): State<ServerState>, Json(req): Json<ChatCompletionReq>) -> Response {
+    if req.mtp.is_some() {
+        return err_response(StatusCode::BAD_REQUEST, "MTP layer 45 is not enabled; use native DFlash2 acceleration");
+    }
+    let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false)
+        && req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
+    let arg_types = extract_tool_arg_types(req.tools.as_deref());
+    let (prompt_str, prepared_images) = match format_chat_prompt_full(
+        &req.messages,
+        req.tools.as_deref(),
+        req.tool_choice.as_ref(),
+        req.reasoning_effort.as_deref(),
+        req.enable_thinking,
+        st.pipeline.vision_cfg.as_ref(),
+    ) {
+        Ok(p) => p,
+        Err(e) => return err_response(StatusCode::BAD_REQUEST, e),
+    };
+    let prompt_ids = match st.tokenizer.encode(&prompt_str) {
+        Ok(ids) => ids,
+        Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let max_new = req.max_completion_tokens.unwrap_or(req.max_tokens).max(1);
+    if prompt_ids.len() + max_new + 16 > st.max_seq_len {
+        return err_response(StatusCode::BAD_REQUEST, format!("prompt ({}) + max_tokens ({}) exceeds reserved max_seq_len {}", prompt_ids.len(), max_new, st.max_seq_len));
+    }
+    let permit = match st.admission.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => return err_response(StatusCode::SERVICE_UNAVAILABLE, "server shutting down"),
+    };
+    let model_name = req.model.unwrap_or_else(|| st.served_model_name.clone());
+    let req_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+    let created = unix_ts();
+    let (temp, top_p, started_think) = (req.temperature, req.top_p, req.enable_thinking);
+    let want_dflash = temp <= 1e-5;
+
+    if !req.stream {
+        let st_bg = st.clone();
+        let prompt_len = prompt_ids.len();
+        let res = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut lease = st_bg.pipeline.acquire_slot_for_prompt(&prompt_ids, want_dflash);
+            let out = st_bg.pipeline.generate_slot_multimodal(
+                &mut lease,
+                &prompt_ids,
+                prepared_images,
+                max_new,
+                temp,
+                top_p,
+                |t| st_bg.tokenizer.is_eos(t),
+                |_| true,
+            )?;
+            let raw_text = st_bg.tokenizer.decode(&out.gen_ids)?;
+            Ok::<_, String>((raw_text, out.gen_ids.len(), out.finish_reason, out.cached_tokens))
+        }).await;
+
+        match res {
+            Ok(Ok((raw_text, comp_toks, finish_reason, cached_tokens))) => {
+                let (reasoning, visible) = split_reasoning(&raw_text, started_think);
+                let (msg_json, eff_finish) = if has_tools {
+                    let (clean_content, tool_calls) = parse_tool_calls(&visible, &arg_types);
+                    if !tool_calls.is_empty() {
+                        let tc_json: Vec<serde_json::Value> =
+                            tool_calls.iter().map(|c| c.to_openai_json()).collect();
+                        let content_val = if clean_content.is_empty() {
+                            serde_json::Value::Null
+                        } else {
+                            serde_json::Value::String(clean_content)
+                        };
+                        (
+                            serde_json::json!({
+                                "role": "assistant",
+                                "content": content_val,
+                                "reasoning_content": reasoning,
+                                "tool_calls": tc_json
+                            }),
+                            "tool_calls",
+                        )
+                    } else {
+                        (
+                            serde_json::json!({
+                                "role": "assistant",
+                                "content": visible,
+                                "reasoning_content": reasoning
+                            }),
+                            finish_reason,
+                        )
+                    }
+                } else {
+                    (
+                        serde_json::json!({
+                            "role": "assistant",
+                            "content": visible,
+                            "reasoning_content": reasoning
+                        }),
+                        finish_reason,
+                    )
+                };
+                Json(serde_json::json!({
+                    "id": req_id, "object": "chat.completion", "created": created, "model": model_name,
+                    "choices": [{
+                        "index": 0,
+                        "message": msg_json,
+                        "finish_reason": eff_finish
+                    }],
+                    "usage": {
+                        "prompt_tokens": prompt_len,
+                        "completion_tokens": comp_toks,
+                        "total_tokens": prompt_len + comp_toks,
+                        "prompt_tokens_details": { "cached_tokens": cached_tokens }
+                    }
+                })).into_response()
+            }
+            Ok(Err(e)) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+            Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    } else {
+        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
+        let st_bg = st.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut lease = st_bg.pipeline.acquire_slot_for_prompt(&prompt_ids, want_dflash);
+            let mut acc_ids: Vec<i32> = Vec::new();
+            let mut prev_decoded = String::new();
+            let mut parser = StreamToolParser::new(started_think, has_tools, arg_types);
+
+            let send_event = |ev: StreamEvent,
+                              tx: &mpsc::Sender<Result<Event, Infallible>>,
+                              req_id: &str,
+                              created: u64,
+                              model_name: &str|
+             -> bool {
+                let delta_json = match ev {
+                    StreamEvent::Reasoning(r) => serde_json::json!({ "reasoning_content": r }),
+                    StreamEvent::Content(c) => serde_json::json!({ "content": c }),
+                    StreamEvent::ToolCall { index, call } => {
+                        serde_json::json!({ "tool_calls": [call.to_openai_delta_json(index)] })
+                    }
+                };
+                let chunk = serde_json::json!({
+                    "id": req_id, "object": "chat.completion.chunk", "created": created, "model": model_name,
+                    "choices": [{"index": 0, "delta": delta_json, "finish_reason": null}]
+                });
+                tx.blocking_send(Ok(Event::default().data(chunk.to_string()))).is_ok()
+            };
+
+            let res = st_bg.pipeline.generate_slot_multimodal(
+                &mut lease,
+                &prompt_ids,
+                prepared_images,
+                max_new,
+                temp,
+                top_p,
+                |t| st_bg.tokenizer.is_eos(t),
+                |new_toks| {
+                    if tx.is_closed() { return false; }
+                    acc_ids.extend_from_slice(new_toks);
+                    let full = st_bg.tokenizer.decode(&acc_ids).unwrap_or_default();
+                    let delta = if full.len() >= prev_decoded.len() && full.starts_with(&prev_decoded) {
+                        full[prev_decoded.len()..].to_string()
+                    } else {
+                        String::new()
+                    };
+                    prev_decoded = full;
+                    if !delta.is_empty() {
+                        for ev in parser.push(&delta) {
+                            if !send_event(ev, &tx, &req_id, created, &model_name) {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                },
+            );
+            for ev in parser.finish() {
+                if !send_event(ev, &tx, &req_id, created, &model_name) {
+                    break;
+                }
+            }
+            let prompt_len = prompt_ids.len();
+            let (finish, comp_toks, cached_tokens) = match res {
+                Ok(out) => (out.finish_reason, out.gen_ids.len(), out.cached_tokens),
+                Err(_) => ("stop", acc_ids.len(), 0),
+            };
+            let eff_finish = if parser.tool_calls_emitted() > 0 {
+                "tool_calls"
+            } else {
+                finish
+            };
+            let done_chunk = serde_json::json!({
+                "id": req_id, "object": "chat.completion.chunk", "created": created, "model": model_name,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": eff_finish}],
+                "usage": {
+                    "prompt_tokens": prompt_len,
+                    "completion_tokens": comp_toks,
+                    "total_tokens": prompt_len + comp_toks,
+                    "prompt_tokens_details": { "cached_tokens": cached_tokens }
+                }
+            });
+            let _ = tx.blocking_send(Ok(Event::default().data(done_chunk.to_string())));
+            let _ = tx.blocking_send(Ok(Event::default().data("[DONE]")));
+        });
+        let stream = ReceiverStream::new(rx);
+        Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+    }
+}
+
+async fn completions_handler(State(st): State<ServerState>, Json(req): Json<CompletionReq>) -> Response {
+    if req.mtp.is_some() {
+        return err_response(StatusCode::BAD_REQUEST, "MTP layer 45 is not enabled; use native DFlash2 acceleration");
+    }
+    let prompt_ids = match st.tokenizer.encode(&req.prompt) {
+        Ok(ids) => ids,
+        Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let max_new = req.max_tokens.max(1);
+    if prompt_ids.len() + max_new + 16 > st.max_seq_len {
+        return err_response(StatusCode::BAD_REQUEST, "exceeds reserved max_seq_len");
+    }
+    let permit = match st.admission.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => return err_response(StatusCode::SERVICE_UNAVAILABLE, "server shutting down"),
+    };
+    let model_name = req.model.unwrap_or_else(|| st.served_model_name.clone());
+    let req_id = format!("cmpl-{}", uuid::Uuid::new_v4());
+    let created = unix_ts();
+    let (temp, top_p) = (req.temperature, req.top_p);
+
+    let want_dflash = temp <= 1e-5;
+    if !req.stream {
+        let st_bg = st.clone();
+        let prompt_len = prompt_ids.len();
+        let res = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut lease = st_bg.pipeline.acquire_slot_for_prompt(&prompt_ids, want_dflash);
+            let out = st_bg.pipeline.generate_slot(
+                &mut lease,
+                &prompt_ids,
+                max_new,
+                temp,
+                top_p,
+                |t| st_bg.tokenizer.is_eos(t),
+                |_| true,
+            )?;
+            let text = st_bg.tokenizer.decode(&out.gen_ids)?;
+            Ok::<_, String>((text, out.gen_ids.len(), out.finish_reason, out.cached_tokens))
+        }).await;
+        match res {
+            Ok(Ok((text, comp_toks, finish_reason, cached_tokens))) => Json(serde_json::json!({
+                "id": req_id, "object": "text_completion", "created": created, "model": model_name,
+                "choices": [{ "index": 0, "text": text, "finish_reason": finish_reason }],
+                "usage": {
+                    "prompt_tokens": prompt_len,
+                    "completion_tokens": comp_toks,
+                    "total_tokens": prompt_len + comp_toks,
+                    "prompt_tokens_details": { "cached_tokens": cached_tokens }
+                }
+            })).into_response(),
+            Ok(Err(e)) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+            Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    } else {
+        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
+        let st_bg = st.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut lease = st_bg.pipeline.acquire_slot_for_prompt(&prompt_ids, want_dflash);
+            let mut acc_ids = Vec::new();
+            let mut prev = String::new();
+            let res = st_bg.pipeline.generate_slot(
+                &mut lease,
+                &prompt_ids,
+                max_new,
+                temp,
+                top_p,
+                |t| st_bg.tokenizer.is_eos(t),
+                |new_toks| {
+                    if tx.is_closed() { return false; }
+                    acc_ids.extend_from_slice(new_toks);
+                    let full = st_bg.tokenizer.decode(&acc_ids).unwrap_or_default();
+                    let delta = if full.len() >= prev.len() && full.starts_with(&prev) { full[prev.len()..].to_string() } else { String::new() };
+                    prev = full;
+                    if !delta.is_empty() {
+                        let chunk = serde_json::json!({
+                            "id": req_id, "object": "text_completion", "created": created, "model": model_name,
+                            "choices": [{"index": 0, "text": delta, "finish_reason": null}]
+                        });
+                        if tx.blocking_send(Ok(Event::default().data(chunk.to_string()))).is_err() { return false; }
+                    }
+                    true
+                },
+            );
+            let finish = res.map(|r| r.finish_reason).unwrap_or("stop");
+            let done = serde_json::json!({ "id": req_id, "object": "text_completion", "created": created, "model": model_name, "choices": [{"index": 0, "text": "", "finish_reason": finish}] });
+            let _ = tx.blocking_send(Ok(Event::default().data(done.to_string())));
+            let _ = tx.blocking_send(Ok(Event::default().data("[DONE]")));
+        });
+        let stream = ReceiverStream::new(rx);
+        Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    if let Err(e) = run_cli(cli).await {
+        eprintln!("ERROR: {}", e);
+        std::process::exit(1);
+    }
+}
+
+async fn run_cli(cli: Cli) -> Result<(), String> {
+    match cli.cmd {
+        Cmd::VerifyGates { model_dir, device, out } => {
+            let report = run_all_kernel_gates(&model_dir, device)?;
+            let pretty = serde_json::to_string_pretty(&report).unwrap();
+            if let Some(parent) = out.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+            fs::write(&out, &pretty).map_err(|e| e.to_string())?;
+            println!("{}", pretty);
+            if report["overall_status"] != "PASS" {
+                return Err("one or more Stage 3 kernel gates FAILED".to_string());
+            }
+            Ok(())
+        }
+        Cmd::Generate {
+            model_dir, dflash2_dir, no_dflash2, no_vision, images, prompt, chat, thinking, max_tokens,
+            temperature, top_p, max_seq_len, profiler, report_html, report_jsonl,
+        } => {
+            let level = ProfilerLevel::from_str_opt(&profiler)?;
+            let df_path = resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2);
+            let df_opt = df_path.as_deref();
+            let enable_vision = !no_vision && !images.is_empty();
+            let engine = Glm5Engine::load_4gpu_with_options(&model_dir, df_opt, enable_vision, 2048, max_seq_len)?;
+            let tok = Glm5Tokenizer::load(&model_dir, engine.config.text_config.eos_token_id.clone())?;
+            if !images.is_empty() {
+                let mut parts: Vec<serde_json::Value> = images
+                    .iter()
+                    .map(|u| serde_json::json!({ "type": "image_url", "image_url": { "url": u } }))
+                    .collect();
+                parts.push(serde_json::json!({ "type": "text", "text": prompt }));
+                let (input_text, prepared_images) = format_chat_prompt_multimodal(
+                    &[ChatMessage {
+                        role: "user".into(),
+                        content: serde_json::Value::Array(parts),
+                        reasoning_content: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                    }],
+                    Some("low"),
+                    thinking,
+                    engine.config.vision_config.as_ref(),
+                )?;
+                let prompt_ids = tok.encode(&input_text)?;
+                let pipeline = PipelineEngine::from_engine(engine, 1, max_seq_len)?;
+                let mut lease = pipeline.acquire_slot();
+                let t_all = Instant::now();
+                let out = pipeline.generate_slot_multimodal(
+                    &mut lease,
+                    &prompt_ids,
+                    prepared_images,
+                    max_tokens,
+                    temperature,
+                    top_p,
+                    |t| tok.is_eos(t),
+                    |_| true,
+                )?;
+                let (gen_ids, prefill_ms, spec_steps, acc_drafts) =
+                    (out.gen_ids, out.prefill_ms, out.spec_steps, out.accepted_drafts);
+                let dec_s = (t_all.elapsed().as_secs_f64() - prefill_ms / 1000.0).max(1e-6);
+                println!("{}", tok.decode(&gen_ids)?);
+                let mean_acc = if spec_steps > 0 { (gen_ids.len().saturating_sub(1)) as f64 / spec_steps as f64 } else { 1.0 };
+                eprintln!(
+                    "[generate] vision+prefill={:.1} ms | decode={} toks in {:.2}s ({:.2} tok/s) | dflash2={} steps={} mean_tok_per_step={:.2} (acc_drafts={})",
+                    prefill_ms, gen_ids.len(), dec_s, gen_ids.len() as f64 / dec_s,
+                    df_opt.is_some(), spec_steps, mean_acc, acc_drafts
+                );
+                return Ok(());
+            }
+            let mut cache = engine.alloc_seq_cache(max_seq_len)?;
+            let mut df_cache = engine.alloc_dflash2_cache(max_seq_len)?;
+            let mut prof = Profiler::new(level, model_dir.display().to_string(), 65536);
+            engine.populate_profiler_ledgers(&mut prof, &cache);
+
+            let input_text = if chat {
+                format_chat_prompt(
+                    &[ChatMessage {
+                        role: "user".into(),
+                        content: serde_json::Value::String(prompt),
+                        reasoning_content: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                    }],
+                    Some("low"),
+                    thinking,
+                )?
+            } else {
+                prompt
+            };
+            let prompt_ids = tok.encode(&input_text)?;
+            let t_all = Instant::now();
+            let (gen_ids, _, prefill_ms, spec_steps, acc_drafts) = generate_tokens_sync(
+                &engine, &tok, &mut cache, df_cache.as_mut(), &mut prof,
+                &prompt_ids, max_tokens, temperature, top_p, |_| true,
+            )?;
+            let dec_s = (t_all.elapsed().as_secs_f64() - prefill_ms / 1000.0).max(1e-6);
+            println!("{}", tok.decode(&gen_ids)?);
+            let mean_acc = if spec_steps > 0 { (gen_ids.len().saturating_sub(1)) as f64 / spec_steps as f64 } else { 1.0 };
+            eprintln!(
+                "[generate] prefill={:.1} ms | decode={} toks in {:.2}s ({:.2} tok/s) | dflash2={} steps={} mean_tok_per_step={:.2} (acc_drafts={})",
+                prefill_ms, gen_ids.len(), dec_s, gen_ids.len() as f64 / dec_s,
+                df_opt.is_some(), spec_steps, mean_acc, acc_drafts
+            );
+            if let Some(hp) = report_html { prof.export_html_dashboard(&hp).map_err(|e| e.to_string())?; }
+            if let Some(jp) = report_jsonl { prof.export_jsonl(&jp).map_err(|e| e.to_string())?; }
+            Ok(())
+        }
+        Cmd::Bench { model_dir, dflash2_dir, no_dflash2, decode_tokens, max_seq_len, out, html_out, jsonl_out } => {
+            let df_path = resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2);
+            let df_opt = df_path.as_deref();
+            let engine = Glm5Engine::load_4gpu(&model_dir, df_opt, 64, max_seq_len)?;
+            let tok = Glm5Tokenizer::load(&model_dir, engine.config.text_config.eos_token_id.clone())?;
+            let mut cache = engine.alloc_seq_cache(max_seq_len)?;
+            let mut df_cache = engine.alloc_dflash2_cache(max_seq_len)?;
+
+            let prose_prompt = format_chat_prompt(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: serde_json::Value::String("Explain in clear technical detail how Ampere SM80 GPUs accelerate BF16 and INT4 matrix multiplication.".into()),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                }],
+                Some("low"), false,
+            )?;
+            let code_prompt = format_chat_prompt(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: serde_json::Value::String("Write a clean, well-documented Rust implementation of a lock-free ring buffer with push, pop, and unit tests.".into()),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                }],
+                Some("low"), false,
+            )?;
+            let structured_prompt = format_chat_prompt(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: serde_json::Value::String("Output a clean JSON array of 12 European countries with keys: name, capital, currency, population_millions.".into()),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                }],
+                Some("low"), false,
+            )?;
+            let prose_ids = tok.encode(&prose_prompt)?;
+            let code_ids = tok.encode(&code_prompt)?;
+            let structured_ids = tok.encode(&structured_prompt)?;
+
+            // Warmup spec-off AND dflash2 CUDA graphs before timed runs
+            eprintln!("[bench] Warmup pass (capturing S=1 and S=8 CUDA Graphs)...");
+            {
+                let mut p0 = Profiler::new(ProfilerLevel::Off, "warmup", 64);
+                let _ = generate_tokens_sync(&engine, &tok, &mut cache, None, &mut p0, &prose_ids, 8, 0.0, 1.0, |_| true)?;
+                if engine.dflash2.is_some() {
+                    let _ = generate_tokens_sync(&engine, &tok, &mut cache, df_cache.as_mut(), &mut p0, &prose_ids, 16, 0.0, 1.0, |_| true)?;
+                }
+            }
+
+            // 1. Spec-Off Profiler=Off (prose, 64 toks)
+            let spec_off_len = decode_tokens.min(64);
+            eprintln!("[bench] 1/4 Running Spec-Off (Profiler=Off, {} toks)...", spec_off_len);
+            let (ids_off, pre_off, dec_off_ms, mut step_ms_off) = {
+                cache.reset()?;
+                let mut p = Profiler::new(ProfilerLevel::Off, model_dir.display().to_string(), 64);
+                let t0 = Instant::now();
+                let mut nxt = engine.forward_tokens_greedy(&prose_ids, &mut cache, None, 0, Phase::Prefill, Some(&mut p))?;
+                let pre_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let mut gen = vec![nxt];
+                let mut sms = Vec::new();
+                let td = Instant::now();
+                for step in 1..spec_off_len {
+                    if tok.is_eos(nxt) { break; }
+                    let ts = Instant::now();
+                    nxt = engine.forward_tokens_greedy(&[nxt], &mut cache, None, step as u64, Phase::Decode, Some(&mut p))?;
+                    sms.push(ts.elapsed().as_secs_f64() * 1000.0);
+                    gen.push(nxt);
+                }
+                (gen, pre_ms, td.elapsed().as_secs_f64() * 1000.0, sms)
+            };
+
+            // 2. Spec-Off Profiler=Counters (prose, 64 toks) — matched A/B
+            eprintln!("[bench] 2/4 Running Spec-Off (Profiler=Counters, {} toks)...", spec_off_len);
+            let (ids_cnt, _pre_cnt, dec_cnt_ms, prof_cnt) = {
+                cache.reset()?;
+                let mut p = Profiler::new(ProfilerLevel::Counters, model_dir.display().to_string(), 65536);
+                p.set_workload_id(format!("bench_spec_off_{}tok", spec_off_len));
+                engine.populate_profiler_ledgers(&mut p, &cache);
+                let mut nxt = engine.forward_tokens_greedy(&prose_ids, &mut cache, None, 0, Phase::Prefill, Some(&mut p))?;
+                let mut gen = vec![nxt];
+                let td = Instant::now();
+                for step in 1..spec_off_len {
+                    if tok.is_eos(nxt) { break; }
+                    nxt = engine.forward_tokens_greedy(&[nxt], &mut cache, None, step as u64, Phase::Decode, Some(&mut p))?;
+                    gen.push(nxt);
+                }
+                (gen, 0.0f64, td.elapsed().as_secs_f64() * 1000.0, p)
+            };
+            let prof_parity_ok = ids_off == ids_cnt;
+            let prof_overhead_pct = ((dec_cnt_ms - dec_off_ms) / dec_off_ms.max(1e-6)) * 100.0;
+
+            step_ms_off.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let spec_off_tps = (ids_off.len().saturating_sub(1)) as f64 / (dec_off_ms / 1000.0).max(1e-6);
+
+            // 3. DFlash2 K=7 on PROSE prompt (exact lossless parity check vs ids_off!)
+            let mut dflash_prose_json = serde_json::json!(null);
+            let mut dflash_code_json = serde_json::json!(null);
+            let mut dflash_struct_json = serde_json::json!(null);
+            let mut dflash_parity_ok = true;
+
+            if engine.dflash2.is_some() {
+                eprintln!("[bench] 3/5 Running DFlash2 K=7 on PROSE ({} toks)...", decode_tokens);
+                let mut p = Profiler::new(ProfilerLevel::Off, "dflash2-prose", 64);
+                let t0 = Instant::now();
+                let (ids_df_p, _, pre_df_p, steps_p, acc_p) = generate_tokens_sync(
+                    &engine, &tok, &mut cache, df_cache.as_mut(), &mut p,
+                    &prose_ids, decode_tokens, 0.0, 1.0, |_| true,
+                )?;
+                let dec_df_p_s = (t0.elapsed().as_secs_f64() - pre_df_p / 1000.0).max(1e-6);
+                let cmp_len = ids_off.len().min(ids_df_p.len());
+                dflash_parity_ok = ids_off[..cmp_len] == ids_df_p[..cmp_len];
+                let tps_p = (ids_df_p.len().saturating_sub(1)) as f64 / dec_df_p_s;
+                let mean_tok_step_p = (ids_df_p.len().saturating_sub(1)) as f64 / steps_p.max(1) as f64;
+                dflash_prose_json = serde_json::json!({
+                    "tokens": ids_df_p.len(),
+                    "steps": steps_p,
+                    "accepted_drafts": acc_p,
+                    "mean_tokens_per_step": mean_tok_step_p,
+                    "prefill_ms": pre_df_p,
+                    "decode_s": dec_df_p_s,
+                    "decode_tok_per_s": tps_p,
+                    "lossless_parity_with_spec_off": dflash_parity_ok,
+                    "preview": tok.decode(&ids_df_p[..ids_df_p.len().min(64)])?,
+                });
+
+                eprintln!("[bench] 4/5 Running DFlash2 K=7 on CODE ({} toks)...", decode_tokens);
+                let t1 = Instant::now();
+                let (ids_df_c, _, pre_df_c, steps_c, acc_c) = generate_tokens_sync(
+                    &engine, &tok, &mut cache, df_cache.as_mut(), &mut p,
+                    &code_ids, decode_tokens, 0.0, 1.0, |_| true,
+                )?;
+                let dec_df_c_s = (t1.elapsed().as_secs_f64() - pre_df_c / 1000.0).max(1e-6);
+                let tps_c = (ids_df_c.len().saturating_sub(1)) as f64 / dec_df_c_s;
+                let mean_tok_step_c = (ids_df_c.len().saturating_sub(1)) as f64 / steps_c.max(1) as f64;
+                dflash_code_json = serde_json::json!({
+                    "tokens": ids_df_c.len(),
+                    "steps": steps_c,
+                    "accepted_drafts": acc_c,
+                    "mean_tokens_per_step": mean_tok_step_c,
+                    "prefill_ms": pre_df_c,
+                    "decode_s": dec_df_c_s,
+                    "decode_tok_per_s": tps_c,
+                    "preview": tok.decode(&ids_df_c[..ids_df_c.len().min(64)])?,
+                });
+
+                eprintln!("[bench] 5/5 Running DFlash2 K=7 on STRUCTURED JSON ({} toks)...", decode_tokens);
+                let t2 = Instant::now();
+                let (ids_df_s, _, pre_df_s, steps_s, acc_s) = generate_tokens_sync(
+                    &engine, &tok, &mut cache, df_cache.as_mut(), &mut p,
+                    &structured_ids, decode_tokens, 0.0, 1.0, |_| true,
+                )?;
+                let dec_df_s_s = (t2.elapsed().as_secs_f64() - pre_df_s / 1000.0).max(1e-6);
+                let tps_s = (ids_df_s.len().saturating_sub(1)) as f64 / dec_df_s_s;
+                let mean_tok_step_s = (ids_df_s.len().saturating_sub(1)) as f64 / steps_s.max(1) as f64;
+                dflash_struct_json = serde_json::json!({
+                    "tokens": ids_df_s.len(),
+                    "steps": steps_s,
+                    "accepted_drafts": acc_s,
+                    "mean_tokens_per_step": mean_tok_step_s,
+                    "prefill_ms": pre_df_s,
+                    "decode_s": dec_df_s_s,
+                    "decode_tok_per_s": tps_s,
+                    "preview": tok.decode(&ids_df_s[..ids_df_s.len().min(64)])?,
+                });
+            }
+
+            prof_cnt.export_html_dashboard(&html_out).map_err(|e| e.to_string())?;
+            prof_cnt.export_jsonl(&jsonl_out).map_err(|e| e.to_string())?;
+
+            let report = serde_json::json!({
+                "schema_version": "0.3",
+                "model_dir": model_dir.display().to_string(),
+                "dflash2_enabled": engine.dflash2.is_some(),
+                "profiler_off_vs_counters_parity": prof_parity_ok,
+                "profiler_counters_overhead_pct": prof_overhead_pct,
+                "spec_off_prose": {
+                    "prompt_tokens": prose_ids.len(),
+                    "generated_tokens": ids_off.len(),
+                    "prefill_ms": pre_off,
+                    "decode_tok_per_s": spec_off_tps,
+                    "decode_p50_ms": percentile(&step_ms_off, 0.50),
+                    "decode_p95_ms": percentile(&step_ms_off, 0.95),
+                    "decode_p99_ms": percentile(&step_ms_off, 0.99),
+                    "preview": tok.decode(&ids_off)?,
+                },
+                "dflash2_prose": dflash_prose_json,
+                "dflash2_code": dflash_code_json,
+                "dflash2_structured": dflash_struct_json,
+                "profiler_summary": prof_cnt.summarize(),
+            });
+
+            if let Some(parent) = out.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+            let pretty = serde_json::to_string_pretty(&report).unwrap();
+            fs::write(&out, &pretty).map_err(|e| e.to_string())?;
+            println!("{}", pretty);
+            if !prof_parity_ok {
+                return Err("CRITICAL: profiler off vs counters parity mismatch!".to_string());
+            }
+            if !dflash_parity_ok {
+                return Err("CRITICAL: DFlash2 lossless greedy parity mismatch with target spec-off!".to_string());
+            }
+            Ok(())
+        }
+        Cmd::Serve {
+            model_dir, dflash2_dir, no_dflash2, no_vision, host, port, served_model_name,
+            max_seq_len, gpu_memory_utilization, max_num_seqs, max_chunk_tokens, profiler,
+        } => {
+            let level = ProfilerLevel::from_str_opt(&profiler)?;
+            let df_path = resolve_dflash2_dir(&model_dir, &dflash2_dir, no_dflash2);
+            let df_opt = df_path.as_deref();
+            let engine = Glm5Engine::load_4gpu_with_options(&model_dir, df_opt, !no_vision, max_chunk_tokens, max_seq_len)?;
+            let tokenizer = Arc::new(Glm5Tokenizer::load(&model_dir, engine.config.text_config.eos_token_id.clone())?);
+            let num_slots = max_num_seqs.max(1);
+            let (eff_max_seq, total_kv_tokens) =
+                engine.compute_auto_kv_capacity(gpu_memory_utilization, num_slots, max_seq_len)?;
+            eprintln!(
+                "[glm53f-sm80] Auto VRAM KV sizing (util={:.2}): max_seq_len={} per slot x {} concurrent slots = {} total KV tokens!",
+                gpu_memory_utilization, eff_max_seq, num_slots, total_kv_tokens
+            );
+            let prof = Profiler::new(level, model_dir.display().to_string(), 65536);
+            let pipeline = Arc::new(PipelineEngine::from_engine(engine, num_slots, eff_max_seq)?);
+
+            let state = ServerState {
+                pipeline,
+                tokenizer,
+                profiler: Arc::new(Mutex::new(prof)),
+                admission: Arc::new(Semaphore::new(num_slots)),
+                served_model_name,
+                max_seq_len: eff_max_seq,
+            };
+
+            let app = Router::new()
+                .route("/health", get(health_handler))
+                .route("/v1/models", get(models_handler))
+                .route("/v1/chat/completions", post(chat_completions_handler))
+                .route("/v1/completions", post(completions_handler))
+                .route("/v1/profiler/summary", get(profiler_summary_handler))
+                .route("/v1/profiler/dashboard", get(profiler_dashboard_handler))
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+                .with_state(state);
+
+            let addr = format!("{}:{}", host, port);
+            let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| format!("bind {}: {}", addr, e))?;
+            eprintln!(
+                "[glm53f-sm80] OpenAI-compatible native SM80 pipelined server listening on http://{} (max_seq_len={}, slots={}, total_kv={}, vision={})",
+                addr, eff_max_seq, num_slots, total_kv_tokens, !no_vision
+            );
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                    eprintln!("[glm53f-sm80] Shutdown signal received...");
+                })
+                .await
+                .map_err(|e| format!("server error: {}", e))?;
+            Ok(())
+        }
+    }
+}

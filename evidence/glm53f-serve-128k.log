@@ -1,0 +1,8 @@
+[glm5-engine] Loading GLM-5.3-Flash text-only W4A16 (Marlin-repacked sm_80) across 4x CMP 170HX (splits=[(0, 13), (13, 24), (24, 35), (35, 45)])...
+[glm5-engine] GPU 0 ready: layers 0..12 | fixed=5.80 GiB experts=34.80 GiB free=22.07 GiB
+[glm5-engine] GPU 1 ready: layers 13..23 | fixed=3.31 GiB experts=38.29 GiB free=21.08 GiB
+[glm5-engine] GPU 2 ready: layers 24..34 | fixed=3.33 GiB experts=38.29 GiB free=21.06 GiB
+[glm5-engine] GPU 3 ready: layers 35..44 | fixed=4.18 GiB experts=34.80 GiB free=23.68 GiB
+[dflash2] Loaded GLM-5.3-Flash-DFlash2 on GPU 3 (5 layers, block_size=8, tap_layers_0based=[5, 14, 24, 33, 42])
+[glm5-engine] All 4 GPUs loaded in 457.55s!
+[glm53f-sm80] OpenAI-compatible native SM80 server listening on http://127.0.0.1:8000

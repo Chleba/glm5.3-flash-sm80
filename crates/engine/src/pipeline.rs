@@ -1,0 +1,2619 @@
+//! 4-GPU Dedicated Worker Thread Pipeline Engine for GLM-5.3-Flash (PP4 + Multi-Slot Concurrency + Pipelined Prefill).
+//!
+//! Architecture:
+//! - 4 persistent OS threads, each pinned to GPU `stage_idx` (`0..3`) and exclusively owning its `StageRunner`,
+//!   per-slot `LayerState`s, and per-slot CUDA Graphs (`S=1` and adaptive DFlash2 `S in {4, 6, 8}`).
+//! - Ping-pong receive buffers (`recv_bufs[2]`) between adjacent GPUs with immediate post-D2D release acks so
+//!   GPU `i` computes the next micro-batch / concurrent user while GPU `i+1` computes the previous one.
+//! - Pipelined micro-batched prefill streams `max_chunk_tokens` chunks across all 4 GPUs in strict causal order
+//!   (100% bit-exact, ~3.8x prefill speedup).
+//! - Multi-slot concurrent decode (`num_slots` independent KV/KDA/DFlash2 slots from auto-sized full-VRAM pool)
+//!   keeps all 4 GPUs saturated across concurrent users (~3.5-3.8x aggregate decode speedup).
+
+use crate::config::{TextConfig, VisionConfig};
+use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Snapshot};
+use crate::model::{
+    sample_token, AttnWeights, BatchSlice, DsaLayerState, Glm5Engine, KdaLayerState,
+    KdaStateSnapshot, LayerState, StageRunner,
+};
+use crate::vision::{PreparedImage, VisionEncoder};
+use glm5_kernels::{
+    capture_graph, check, set_device, set_stream, sync_device, CudaEvent, CudaGraphExec, CudaStream,
+    DeviceBuf,
+};
+use glm5_profiler::Phase;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadMode {
+    None,
+    Argmax(usize),
+    FullLogitsLast,
+}
+
+pub enum ForwardReply {
+    Ack,
+    Argmax(Vec<i32>),
+    SpecVerifyAndDraft {
+        target_preds: Vec<i32>,
+        next_drafts: Vec<i32>,
+    },
+    Logits(Vec<f32>),
+}
+
+struct ForwardJob {
+    slot_id: usize,
+    tokens: Vec<i32>,
+    s: usize,
+    past_len: usize,
+    pending_accept: usize,
+    speculative_mode: bool,
+    capture_aux: bool,
+    ingest_aux_prefill: bool,
+    advance_df_ctx_only: bool,
+    aux_seq: u64,
+    spec_verify_drafts: Option<Vec<i32>>,
+    visual_buf: Option<Arc<DeviceBuf>>,
+    visual_splices: Vec<(usize, usize, usize)>,
+    head_mode: HeadMode,
+    reply: Option<SyncSender<Result<ForwardReply, String>>>,
+}
+
+enum StageMsg {
+    Forward {
+        job: ForwardJob,
+        in_ping: usize,
+    },
+    ForwardBatch {
+        jobs: Vec<ForwardJob>,
+        in_ping: usize,
+    },
+    EncodeImages {
+        images: Vec<PreparedImage>,
+        reply: SyncSender<Result<Arc<DeviceBuf>, String>>,
+    },
+    ResetSlot {
+        slot_id: usize,
+        ack: Option<SyncSender<Result<(), String>>>,
+    },
+    SaveSnapshot {
+        slot_id: usize,
+        ckpt_idx: usize,
+        ack: Option<SyncSender<Result<(), String>>>,
+    },
+    RestoreSnapshot {
+        slot_id: usize,
+        ckpt_idx: usize,
+        ack: Option<SyncSender<Result<(), String>>>,
+    },
+    FlushPendingKda {
+        slot_id: usize,
+        seq_len: usize,
+        pending_accept: usize,
+        ack: Option<SyncSender<Result<(), String>>>,
+    },
+    /// Sent directly to Stage 3 (GPU 3) for DFlash2 ingest + next-block draft in 1 GPU round-trip!
+    DFlash2IngestAndDraft {
+        slot_id: usize,
+        accept_len: usize,
+        next_anchor: Option<i32>,
+        reply: SyncSender<Result<Vec<i32>, String>>,
+    },
+    Shutdown,
+}
+
+#[derive(Clone)]
+struct AuxDstTarget {
+    dst_ptr: usize,
+    dst_dev: i32,
+}
+
+enum XferPayload {
+    Single(ForwardJob),
+    Batch(Vec<ForwardJob>),
+}
+
+struct XferJob {
+    payload: XferPayload,
+    ping: usize,
+    stream_bytes: usize,
+    tap_bytes: usize,
+}
+
+struct XferLink {
+    tx: SyncSender<Option<XferJob>>,
+    send_bufs: [DeviceBuf; 2],
+    aux_send_bufs: [Vec<DeviceBuf>; 2],
+    send_free_rx: [Receiver<()>; 2],
+    send_ready_ev: [Arc<CudaEvent>; 2],
+    xfer_done_ev: [Arc<CudaEvent>; 2],
+}
+
+pub struct SlotMeta {
+    pub slot_id: usize,
+    pub max_seq: usize,
+    pub seq_len: usize,
+    pub pending_accept: usize,
+    pub ema_acc: f32,
+    pub ema_rej: f32,
+    pub cur_k: usize,
+    pub aux_seq: u64,
+}
+
+fn choose_adaptive_k(ema_p: f32, cur_k: usize, active: usize, max_draft: usize) -> usize {
+    let k_cap = if active >= 3 {
+        3usize
+    } else if active == 2 {
+        5usize
+    } else {
+        7usize
+    }
+    .min(max_draft);
+    if k_cap <= 3 {
+        return k_cap;
+    }
+    // Calibrated v6 relative step costs for K = 3, 4, 5, 6, 7 (S = 4, 5, 6, 7, 8) on 4x CMP 170HX
+    const COSTS: [f32; 5] = [1.00, 1.09, 1.17, 1.24, 1.31];
+    let p = ema_p.clamp(0.10, 0.995);
+    let score = |k: usize| -> f32 {
+        let e_tok = if p >= 0.994 {
+            (k + 1) as f32
+        } else {
+            (1.0 - p.powi((k + 1) as i32)) / (1.0 - p)
+        };
+        e_tok / COSTS[k - 3]
+    };
+    let clamped_cur = cur_k.clamp(3, k_cap);
+    let cur_sc = score(clamped_cur);
+    let mut best_k = clamped_cur;
+    let mut best_sc = cur_sc;
+    for k in 3..=k_cap {
+        let sc = score(k);
+        if sc > best_sc {
+            best_sc = sc;
+            best_k = k;
+        }
+    }
+    if best_k != clamped_cur && best_sc > cur_sc * 1.03 {
+        best_k
+    } else {
+        clamped_cur
+    }
+}
+
+/// Token ID for `<|user|>` in GLM-5.3 tokenizer, used to locate the System+Tools preamble boundary.
+const USER_ROLE_TOKEN_ID: i32 = 154827;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixMatch {
+    None,
+    Live(usize),
+    Ckpt(usize, usize),
+}
+
+impl PrefixMatch {
+    pub fn matched_len(self) -> usize {
+        match self {
+            PrefixMatch::None => 0,
+            PrefixMatch::Live(n) | PrefixMatch::Ckpt(_, n) => n,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct SlotCacheState {
+    pub live_tokens: Vec<i32>,
+    pub live_has_dflash: bool,
+    pub ckpt_tokens: [Vec<i32>; 2],
+    pub ckpt_has_dflash: [bool; 2],
+    pub last_used_tick: u64,
+}
+
+impl SlotCacheState {
+    pub fn best_match(
+        &self,
+        prompt_ids: &[i32],
+        want_dflash: bool,
+        image_token_id: i32,
+    ) -> PrefixMatch {
+        if prompt_ids.len() <= 1 {
+            return PrefixMatch::None;
+        }
+        // Never match at or past the first image placeholder token, since different images share the same ID.
+        let first_img = prompt_ids
+            .iter()
+            .position(|&id| id == image_token_id)
+            .unwrap_or(prompt_ids.len());
+        // Strict prefix only: we always need >= 1 suffix token to produce next-token logits.
+        let max_len = first_img.min(prompt_ids.len() - 1);
+        if max_len == 0 {
+            return PrefixMatch::None;
+        }
+
+        let is_valid = |toks: &[i32], has_df: bool| -> bool {
+            !toks.is_empty()
+                && toks.len() <= max_len
+                && (!want_dflash || has_df)
+                && prompt_ids[..toks.len()] == *toks
+        };
+
+        let mut best = PrefixMatch::None;
+        let mut best_len = 0usize;
+
+        if is_valid(&self.live_tokens, self.live_has_dflash) {
+            best = PrefixMatch::Live(self.live_tokens.len());
+            best_len = self.live_tokens.len();
+        }
+        for idx in 0..2 {
+            if is_valid(&self.ckpt_tokens[idx], self.ckpt_has_dflash[idx])
+                && self.ckpt_tokens[idx].len() > best_len
+            {
+                best = PrefixMatch::Ckpt(idx, self.ckpt_tokens[idx].len());
+                best_len = self.ckpt_tokens[idx].len();
+            }
+        }
+        best
+    }
+
+    /// Invalidate live state and any checkpoint whose token length exceeds `write_pos`
+    /// (since DSA KV cache at `>= write_pos` is about to be overwritten).
+    pub fn invalidate_above(&mut self, write_pos: usize) {
+        self.live_tokens.clear();
+        self.live_has_dflash = false;
+        for idx in 0..2 {
+            if self.ckpt_tokens[idx].len() > write_pos {
+                self.ckpt_tokens[idx].clear();
+                self.ckpt_has_dflash[idx] = false;
+            }
+        }
+    }
+
+    pub fn clear_all(&mut self) {
+        self.live_tokens.clear();
+        self.live_has_dflash = false;
+        for idx in 0..2 {
+            self.ckpt_tokens[idx].clear();
+            self.ckpt_has_dflash[idx] = false;
+        }
+    }
+}
+
+struct SlotPoolInner {
+    free: Vec<usize>,
+    caches: Vec<SlotCacheState>,
+    tick: u64,
+}
+
+pub struct SlotPool {
+    inner: Mutex<SlotPoolInner>,
+    cv: Condvar,
+}
+
+impl SlotPool {
+    fn new(num_slots: usize) -> Self {
+        Self {
+            inner: Mutex::new(SlotPoolInner {
+                free: (0..num_slots).rev().collect(),
+                caches: (0..num_slots).map(|_| SlotCacheState::default()).collect(),
+                tick: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn acquire_best(
+        &self,
+        prompt_ids: &[i32],
+        want_dflash: bool,
+        image_token_id: i32,
+    ) -> (usize, PrefixMatch, SlotCacheState) {
+        let mut g = self.inner.lock().unwrap();
+        loop {
+            if !g.free.is_empty() {
+                let mut best_pos = 0usize;
+                let mut best_match = PrefixMatch::None;
+                let mut best_len = 0usize;
+                let mut best_is_live = false;
+                let mut best_tick = 0u64;
+
+                for (pos, &slot_id) in g.free.iter().enumerate() {
+                    let st = &g.caches[slot_id];
+                    let m = st.best_match(prompt_ids, want_dflash, image_token_id);
+                    let mlen = m.matched_len();
+                    let is_live = matches!(m, PrefixMatch::Live(_));
+                    if mlen > best_len
+                        || (mlen > 0
+                            && mlen == best_len
+                            && (is_live && !best_is_live
+                                || (is_live == best_is_live && st.last_used_tick > best_tick)))
+                    {
+                        best_pos = pos;
+                        best_match = m;
+                        best_len = mlen;
+                        best_is_live = is_live;
+                        best_tick = st.last_used_tick;
+                    }
+                }
+
+                // On a miss, evict the least-recently-used free slot (preferring cold/empty slots first)
+                if best_len == 0 {
+                    let mut lru_pos = 0usize;
+                    let mut lru_key = (usize::MAX, u64::MAX);
+                    for (pos, &slot_id) in g.free.iter().enumerate() {
+                        let st = &g.caches[slot_id];
+                        let stored = st
+                            .live_tokens
+                            .len()
+                            .max(st.ckpt_tokens[0].len())
+                            .max(st.ckpt_tokens[1].len());
+                        let key = (if stored == 0 { 0 } else { 1 }, st.last_used_tick);
+                        if key < lru_key {
+                            lru_key = key;
+                            lru_pos = pos;
+                        }
+                    }
+                    best_pos = lru_pos;
+                }
+
+                let slot_id = g.free.swap_remove(best_pos);
+                let cache_state = std::mem::take(&mut g.caches[slot_id]);
+                return (slot_id, best_match, cache_state);
+            }
+            g = self.cv.wait(g).unwrap();
+        }
+    }
+
+    pub fn release_with_state(&self, id: usize, mut state: SlotCacheState) {
+        let mut g = self.inner.lock().unwrap();
+        g.tick = g.tick.wrapping_add(1);
+        state.last_used_tick = g.tick;
+        g.caches[id] = state;
+        g.free.push(id);
+        self.cv.notify_one();
+    }
+}
+
+pub struct SlotLease {
+    pool: Arc<SlotPool>,
+    active_requests: Arc<AtomicUsize>,
+    pub meta: SlotMeta,
+    pub prefix_match: PrefixMatch,
+    pub cache_state: SlotCacheState,
+    pub committed: bool,
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        self.active_requests.fetch_sub(1, Ordering::Relaxed);
+        let mut state = std::mem::take(&mut self.cache_state);
+        if !self.committed {
+            state.live_tokens.clear();
+            state.live_has_dflash = false;
+        }
+        self.pool.release_with_state(self.meta.slot_id, state);
+    }
+}
+
+pub struct GenerateOutput {
+    pub gen_ids: Vec<i32>,
+    pub finish_reason: &'static str,
+    pub prefill_ms: f64,
+    pub spec_steps: usize,
+    pub accepted_drafts: usize,
+    pub cached_tokens: usize,
+}
+
+pub struct PipelineEngine {
+    pub tc: TextConfig,
+    pub vision_cfg: Option<VisionConfig>,
+    pub image_token_id: i32,
+    pub max_chunk_tokens: usize,
+    pub max_seq_per_slot: usize,
+    pub total_kv_tokens: usize,
+    pub num_slots: usize,
+    pub has_dflash2: bool,
+    pub dflash2_sliding_window: usize,
+    stage0_tx: SyncSender<StageMsg>,
+    stage3_tx: SyncSender<StageMsg>,
+    pool: Arc<SlotPool>,
+    active_requests: Arc<AtomicUsize>,
+    next_aux_seq: AtomicU64,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl PipelineEngine {
+    /// Convert a loaded `Glm5Engine` into a 4-GPU pipelined worker engine with `num_slots` concurrent KV slots.
+    pub fn from_engine(
+        engine: Glm5Engine,
+        num_slots: usize,
+        max_seq_per_slot: usize,
+    ) -> Result<Self, String> {
+        let num_stages = engine.stages.len();
+        assert_eq!(num_stages, 4, "PipelineEngine expects 4 stages");
+        let tc = engine.config.text_config.clone();
+        let vision_cfg = if engine.vision.is_some() {
+            engine.config.vision_config.clone()
+        } else {
+            None
+        };
+        let image_token_id = engine.config.image_token_id;
+        let max_chunk_tokens = engine.max_chunk_tokens;
+        let has_dflash2 = engine.dflash2.is_some();
+        let dflash2_sliding_window = engine.dflash2.as_ref().map(|d| d.cfg.sliding_window).unwrap_or(0);
+        let tap_layers: Option<Vec<usize>> = engine.dflash2.as_ref().map(|d| d.tap_layers_0based.clone());
+        let dflash_dev = engine.dflash2.as_ref().map(|d| d.dev).unwrap_or(3);
+
+        // Allocate per-slot DFlash2Caches + 2 prefix-cache snapshots on GPU 3 first so upstream stages know exact tap destination pointers!
+        let mut slot_df_caches: Vec<Option<DFlash2Cache>> = Vec::with_capacity(num_slots);
+        let mut slot_df_snaps: Vec<[Option<DFlash2Snapshot>; 2]> = Vec::with_capacity(num_slots);
+        if let Some(ref df) = engine.dflash2 {
+            set_device(df.dev)?;
+            set_stream(std::ptr::null_mut())?;
+            for _ in 0..num_slots {
+                slot_df_caches.push(Some(DFlash2Cache::new(df.dev, max_seq_per_slot, max_chunk_tokens, &df.cfg)?));
+                slot_df_snaps.push([
+                    Some(DFlash2Snapshot::new(df.dev, &df.cfg)?),
+                    Some(DFlash2Snapshot::new(df.dev, &df.cfg)?),
+                ]);
+            }
+            sync_device()?;
+        } else {
+            for _ in 0..num_slots {
+                slot_df_caches.push(None);
+                slot_df_snaps.push([None, None]);
+            }
+        }
+
+        // Pre-compute per-stage aux tap destination pointers for every slot
+        let mut stage_aux_targets: Vec<Vec<Vec<AuxDstTarget>>> = Vec::with_capacity(num_stages);
+        for st in &engine.stages {
+            let mut per_slot = Vec::with_capacity(num_slots);
+            for slot_id in 0..num_slots {
+                let mut local_targets = Vec::new();
+                if let (Some(ref taps), Some(ref dfc)) = (&tap_layers, &slot_df_caches[slot_id]) {
+                    for lw in &st.layers {
+                        if let Some(global_idx) = taps.iter().position(|&t| t == lw.layer_idx) {
+                            local_targets.push(AuxDstTarget {
+                                dst_ptr: dfc.aux_tap_bufs[global_idx].as_mut_ptr() as usize,
+                                dst_dev: dflash_dev,
+                            });
+                        }
+                    }
+                }
+                per_slot.push(local_targets);
+            }
+            stage_aux_targets.push(per_slot);
+        }
+
+        // Allocate per-stage per-slot LayerStates, 2x KDA prefix-cache snapshots, and ping-pong receive buffers
+        let stream_buf_bytes = max_chunk_tokens * tc.hc_mult * tc.hidden_size * 2;
+        let mut all_stage_slot_states: Vec<Vec<Vec<LayerState>>> = Vec::with_capacity(num_stages);
+        let mut all_stage_slot_kda_snaps: Vec<Vec<[Vec<Option<KdaStateSnapshot>>; 2]>> =
+            Vec::with_capacity(num_stages);
+        let mut all_stage_recv_bufs: Vec<Option<[DeviceBuf; 2]>> = Vec::with_capacity(num_stages);
+        let mut recv_ptrs_by_stage: Vec<[usize; 2]> = vec![[0, 0]; num_stages];
+
+        for (stage_idx, st) in engine.stages.iter().enumerate() {
+            set_device(st.dev)?;
+            set_stream(std::ptr::null_mut())?;
+            if stage_idx > 0 {
+                let b0 = DeviceBuf::alloc(st.dev, stream_buf_bytes)?;
+                let b1 = DeviceBuf::alloc(st.dev, stream_buf_bytes)?;
+                recv_ptrs_by_stage[stage_idx] = [b0.as_mut_ptr() as usize, b1.as_mut_ptr() as usize];
+                all_stage_recv_bufs.push(Some([b0, b1]));
+            } else {
+                all_stage_recv_bufs.push(None);
+            }
+            let mut per_slot = Vec::with_capacity(num_slots);
+            let mut per_slot_snaps = Vec::with_capacity(num_slots);
+            for _ in 0..num_slots {
+                let mut local = Vec::with_capacity(st.layers.len());
+                let mut snap0 = Vec::with_capacity(st.layers.len());
+                let mut snap1 = Vec::with_capacity(st.layers.len());
+                for lw in &st.layers {
+                    match lw.attn {
+                        AttnWeights::Kda(_) => {
+                            local.push(LayerState::Kda(KdaLayerState::new(st.dev, &tc)?));
+                            snap0.push(Some(KdaStateSnapshot::new(st.dev, &tc)?));
+                            snap1.push(Some(KdaStateSnapshot::new(st.dev, &tc)?));
+                        }
+                        AttnWeights::Dsa(_) => {
+                            local.push(LayerState::Dsa(DsaLayerState::new(st.dev, max_seq_per_slot, &tc)?));
+                            snap0.push(None);
+                            snap1.push(None);
+                        }
+                    }
+                }
+                per_slot.push(local);
+                per_slot_snaps.push([snap0, snap1]);
+            }
+            sync_device()?;
+            all_stage_slot_states.push(per_slot);
+            all_stage_slot_kda_snaps.push(per_slot_snaps);
+        }
+
+        // Create stage channels (0 -> 1 -> 2 -> 3) and ping-pong buffer-free channels (i+1 -> i)
+        let mut stage_txs: Vec<SyncSender<StageMsg>> = Vec::with_capacity(num_stages);
+        let mut stage_rxs: Vec<Option<Receiver<StageMsg>>> = Vec::with_capacity(num_stages);
+        for _ in 0..num_stages {
+            let (tx, rx) = mpsc::sync_channel::<StageMsg>(64);
+            stage_txs.push(tx);
+            stage_rxs.push(Some(rx));
+        }
+
+        let mut free_txs: Vec<Option<[SyncSender<()>; 2]>> = (0..num_stages).map(|_| None).collect();
+        let mut free_rxs: Vec<Option<[Receiver<()>; 2]>> = (0..num_stages).map(|_| None).collect();
+        let mut stage_peer_ready_evs: Vec<Option<[Arc<CudaEvent>; 2]>> = (0..num_stages).map(|_| None).collect();
+        let mut stage_recv_done_evs: Vec<Option<[Arc<CudaEvent>; 2]>> = (0..num_stages).map(|_| None).collect();
+        let mut xfer_peer_ready_evs: Vec<Option<[Arc<CudaEvent>; 2]>> = (0..num_stages).map(|_| None).collect();
+        let mut xfer_recv_done_evs: Vec<Option<[Arc<CudaEvent>; 2]>> = (0..num_stages).map(|_| None).collect();
+        for stage_idx in 0..(num_stages - 1) {
+            let (tx0, rx0) = mpsc::sync_channel::<()>(2);
+            let (tx1, rx1) = mpsc::sync_channel::<()>(2);
+            // Pre-populate both ping-pong buffers as free!
+            tx0.send(()).unwrap();
+            tx1.send(()).unwrap();
+            free_txs[stage_idx + 1] = Some([tx0, tx1]);
+            free_rxs[stage_idx] = Some([rx0, rx1]);
+            let src_dev = engine.stages[stage_idx].dev;
+            let dst_dev = engine.stages[stage_idx + 1].dev;
+            let pr = [
+                Arc::new(CudaEvent::new(src_dev)?),
+                Arc::new(CudaEvent::new(src_dev)?),
+            ];
+            let rd = [
+                Arc::new(CudaEvent::new(dst_dev)?),
+                Arc::new(CudaEvent::new(dst_dev)?),
+            ];
+            xfer_peer_ready_evs[stage_idx] = Some([pr[0].clone(), pr[1].clone()]);
+            stage_peer_ready_evs[stage_idx + 1] = Some(pr);
+            xfer_recv_done_evs[stage_idx] = Some([rd[0].clone(), rd[1].clone()]);
+            stage_recv_done_evs[stage_idx + 1] = Some(rd);
+        }
+
+        let stage0_tx = stage_txs[0].clone();
+        let stage3_tx = stage_txs[num_stages - 1].clone();
+
+        // Spawn 4 dedicated per-GPU worker threads + 3 dedicated async PCIe transfer threads (100% compute/PCIe overlap!)
+        let mut stages_iter = engine.stages.into_iter();
+        let mut states_iter = all_stage_slot_states.into_iter();
+        let mut kda_snaps_iter = all_stage_slot_kda_snaps.into_iter();
+        let mut recv_iter = all_stage_recv_bufs.into_iter();
+        let mut aux_iter = stage_aux_targets.into_iter();
+        let mut dflash2_opt = engine.dflash2;
+        let mut vision_opt = engine.vision;
+        let mut df_caches_opt = Some(slot_df_caches);
+        let mut df_snaps_opt = Some(slot_df_snaps);
+        let mut workers = Vec::with_capacity(num_stages * 2);
+
+        let active_requests = Arc::new(AtomicUsize::new(0));
+        let aux_ready_seq: Arc<Vec<[AtomicU64; 3]>> = Arc::new(
+            (0..num_slots)
+                .map(|_| [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)])
+                .collect(),
+        );
+        let hidden_bytes = tc.hidden_size * 2;
+
+        for stage_idx in 0..num_stages {
+            let st = stages_iter.next().unwrap();
+            let slot_states = states_iter.next().unwrap();
+            let slot_kda_snaps = kda_snaps_iter.next().unwrap();
+            let recv_bufs = recv_iter.next().unwrap();
+            let aux_targets = aux_iter.next().unwrap();
+            let rx = stage_rxs[stage_idx].take().unwrap();
+            let prev_free_tx = free_txs[stage_idx].take();
+            let prev_peer_ready_ev = stage_peer_ready_evs[stage_idx].take();
+            let prev_recv_done_ev = stage_recv_done_evs[stage_idx].take();
+            let is_first = stage_idx == 0;
+            let is_last = stage_idx + 1 == num_stages;
+
+            let xfer_link = if !is_last {
+                set_device(st.dev)?;
+                set_stream(std::ptr::null_mut())?;
+                let sb0 = DeviceBuf::alloc(st.dev, stream_buf_bytes)?;
+                let sb1 = DeviceBuf::alloc(st.dev, stream_buf_bytes)?;
+                let send_ptrs = [sb0.as_ptr() as usize, sb1.as_ptr() as usize];
+                let n_local_taps = aux_targets.first().map(|v| v.len()).unwrap_or(0);
+                let tap_max_bytes = max_chunk_tokens * tc.hidden_size * 2;
+                let mut aux_sb0 = Vec::with_capacity(n_local_taps);
+                let mut aux_sb1 = Vec::with_capacity(n_local_taps);
+                let mut aux_send_ptrs = [Vec::with_capacity(n_local_taps), Vec::with_capacity(n_local_taps)];
+                for _ in 0..n_local_taps {
+                    let a0 = DeviceBuf::alloc(st.dev, tap_max_bytes)?;
+                    let a1 = DeviceBuf::alloc(st.dev, tap_max_bytes)?;
+                    aux_send_ptrs[0].push(a0.as_ptr() as usize);
+                    aux_send_ptrs[1].push(a1.as_ptr() as usize);
+                    aux_sb0.push(a0);
+                    aux_sb1.push(a1);
+                }
+                let send_ready_ev = [
+                    Arc::new(CudaEvent::new(st.dev)?),
+                    Arc::new(CudaEvent::new(st.dev)?),
+                ];
+                let xfer_done_ev = [
+                    Arc::new(CudaEvent::new(st.dev)?),
+                    Arc::new(CudaEvent::new(st.dev)?),
+                ];
+                sync_device()?;
+
+                let (xfer_tx, xfer_rx) = mpsc::sync_channel::<Option<XferJob>>(8);
+                let (sfree_tx0, sfree_rx0) = mpsc::sync_channel::<()>(2);
+                let (sfree_tx1, sfree_rx1) = mpsc::sync_channel::<()>(2);
+                sfree_tx0.send(()).unwrap();
+                sfree_tx1.send(()).unwrap();
+                let send_free_tx = [sfree_tx0, sfree_tx1];
+
+                let next_tx = stage_txs[stage_idx + 1].clone();
+                let next_recv_ptrs = recv_ptrs_by_stage[stage_idx + 1];
+                let next_free_rx = free_rxs[stage_idx].take().unwrap();
+                let src_dev = st.dev;
+                let dst_dev = (stage_idx + 1) as i32;
+                let aux_targets_xfer = aux_targets.clone();
+                let aux_ready_xfer = aux_ready_seq.clone();
+                let send_ready_ev_x = [send_ready_ev[0].clone(), send_ready_ev[1].clone()];
+                let xfer_done_ev_x = [xfer_done_ev[0].clone(), xfer_done_ev[1].clone()];
+                let peer_ready_ev_x = xfer_peer_ready_evs[stage_idx].take().unwrap();
+                let recv_done_ev_x = xfer_recv_done_evs[stage_idx].take().unwrap();
+
+                let xh = thread::Builder::new()
+                    .name(format!("glm5-xfer{}to{}", src_dev, dst_dev))
+                    .spawn(move || {
+                        let xfer_stream = match CudaStream::new(src_dev) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                eprintln!("[glm5-xfer{}to{}] stream init failed: {}", src_dev, dst_dev, e);
+                                return;
+                            }
+                        };
+                        while let Ok(Some(xj)) = xfer_rx.recv() {
+                            let p = xj.ping;
+                            let mut err_msg: Option<String> = None;
+                            // Wait on GPU event (NO CPU sync!) for src stage's D2D copy into send_bufs[p]
+                            if let Err(e) = send_ready_ev_x[p].wait_on(&xfer_stream) {
+                                err_msg = Some(format!("wait send_ready_ev failed: {}", e));
+                            }
+                            // For decode (not prefill ingest), send streams_a FIRST and wake next GPU immediately,
+                            // overlapping aux_tap PCIe copy 100% with downstream GPU compute!
+                            let defer_aux = match &xj.payload {
+                                XferPayload::Single(job) => job.capture_aux && !job.ingest_aux_prefill,
+                                XferPayload::Batch(_) => true,
+                            };
+                            let mut deferred_aux_items: Vec<(usize, usize, usize, u64)> = Vec::new();
+                            if err_msg.is_none() {
+                                if defer_aux {
+                                    match &xj.payload {
+                                        XferPayload::Single(job) => {
+                                            deferred_aux_items.push((job.slot_id, 0, xj.tap_bytes, job.aux_seq));
+                                        }
+                                        XferPayload::Batch(jobs) => {
+                                            let mut tok_off = 0usize;
+                                            for job in jobs {
+                                                if job.capture_aux {
+                                                    deferred_aux_items.push((job.slot_id, tok_off, job.s * hidden_bytes, job.aux_seq));
+                                                }
+                                                tok_off += job.s;
+                                            }
+                                        }
+                                    }
+                                } else if let XferPayload::Single(job) = &xj.payload {
+                                    if job.capture_aux {
+                                        let sid = job.slot_id;
+                                        for (k, tgt) in aux_targets_xfer[sid].iter().enumerate() {
+                                            let rc = unsafe {
+                                                glm5_kernels::glm5_memcpy_peer_async(
+                                                    tgt.dst_ptr as *mut c_void,
+                                                    tgt.dst_dev,
+                                                    aux_send_ptrs[p][k] as *const c_void,
+                                                    src_dev,
+                                                    xj.tap_bytes,
+                                                    xfer_stream.raw,
+                                                )
+                                            };
+                                            if rc != 0 {
+                                                err_msg = Some(format!("aux peer async failed: {}", rc));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if err_msg.is_none() {
+                                if next_free_rx[p].recv().is_err() {
+                                    break;
+                                }
+                                // Wait on GPU event (NO CPU sync!) for dst stage to finish reading previous recv_bufs[p]
+                                if let Err(e) = recv_done_ev_x[p].wait_on(&xfer_stream) {
+                                    err_msg = Some(format!("wait recv_done_ev failed: {}", e));
+                                } else {
+                                    let rc = unsafe {
+                                        glm5_kernels::glm5_memcpy_peer_async(
+                                            next_recv_ptrs[p] as *mut c_void,
+                                            dst_dev,
+                                            send_ptrs[p] as *const c_void,
+                                            src_dev,
+                                            xj.stream_bytes,
+                                            xfer_stream.raw,
+                                        )
+                                    };
+                                    if rc != 0 {
+                                        err_msg = Some(format!("stage peer async failed: {}", rc));
+                                    } else if let Err(e) = peer_ready_ev_x[p].record(&xfer_stream) {
+                                        err_msg = Some(format!("record peer_ready_ev failed: {}", e));
+                                    }
+                                }
+                            }
+                            if let Some(e) = err_msg {
+                                let _ = xfer_done_ev_x[p].record(&xfer_stream);
+                                let _ = send_free_tx[p].send(());
+                                match xj.payload {
+                                    XferPayload::Single(job) => {
+                                        if let Some(rep) = job.reply {
+                                            let _ = rep.send(Err(e));
+                                        }
+                                    }
+                                    XferPayload::Batch(jobs) => {
+                                        for job in jobs {
+                                            if let Some(rep) = job.reply {
+                                                let _ = rep.send(Err(e.clone()));
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                // Wake next GPU IMMEDIATELY (ZERO xfer_stream.sync() on critical path!) so next GPU
+                                // pre-queues recv_d2d + CUDA Graph on hardware behind peer_ready_ev_x[p]!
+                                let msg = match xj.payload {
+                                    XferPayload::Single(job) => StageMsg::Forward { job, in_ping: p },
+                                    XferPayload::Batch(jobs) => StageMsg::ForwardBatch { jobs, in_ping: p },
+                                };
+                                let _ = next_tx.send(msg);
+                                if !deferred_aux_items.is_empty() {
+                                    let _ = set_device(src_dev);
+                                    for &(sid, tok_off, bytes, _seq) in &deferred_aux_items {
+                                        for (k, tgt) in aux_targets_xfer[sid].iter().enumerate() {
+                                            let src_ptr = (aux_send_ptrs[p][k] + tok_off * hidden_bytes) as *const c_void;
+                                            let _ = unsafe {
+                                                glm5_kernels::glm5_memcpy_peer_async(
+                                                    tgt.dst_ptr as *mut c_void,
+                                                    tgt.dst_dev,
+                                                    src_ptr,
+                                                    src_dev,
+                                                    bytes,
+                                                    xfer_stream.raw,
+                                                )
+                                            };
+                                        }
+                                    }
+                                    let _ = xfer_done_ev_x[p].record(&xfer_stream);
+                                    let _ = xfer_stream.sync();
+                                    for &(sid, _, _, seq) in &deferred_aux_items {
+                                        if seq > 0 && stage_idx < 3 {
+                                            aux_ready_xfer[sid][stage_idx].store(seq, Ordering::Release);
+                                        }
+                                    }
+                                } else {
+                                    let _ = xfer_done_ev_x[p].record(&xfer_stream);
+                                }
+                                let _ = send_free_tx[p].send(());
+                            }
+                        }
+                    })
+                    .map_err(|e| format!("spawn xfer thread: {}", e))?;
+                workers.push(xh);
+
+                Some(XferLink {
+                    tx: xfer_tx,
+                    send_bufs: [sb0, sb1],
+                    aux_send_bufs: [aux_sb0, aux_sb1],
+                    send_free_rx: [sfree_rx0, sfree_rx1],
+                    send_ready_ev,
+                    xfer_done_ev,
+                })
+            } else {
+                None
+            };
+
+            let next_ctrl_tx = if !is_last {
+                Some(stage_txs[stage_idx + 1].clone())
+            } else {
+                None
+            };
+            let tc_w = tc.clone();
+            let taps_w = tap_layers.clone();
+            let df_model = if is_last { dflash2_opt.take() } else { None };
+            let vis_model = if is_first { vision_opt.take() } else { None };
+            let df_caches = if is_last { df_caches_opt.take().unwrap() } else { Vec::new() };
+            let df_snaps = if is_last { df_snaps_opt.take().unwrap() } else { Vec::new() };
+            let active_w = active_requests.clone();
+            let aux_ready_w = aux_ready_seq.clone();
+
+            let handle = thread::Builder::new()
+                .name(format!("glm5-gpu{}", st.dev))
+                .spawn(move || {
+                    stage_worker_loop(
+                        stage_idx,
+                        is_first,
+                        is_last,
+                        st,
+                        tc_w,
+                        taps_w,
+                        recv_bufs,
+                        slot_states,
+                        slot_kda_snaps,
+                        aux_targets,
+                        rx,
+                        prev_free_tx,
+                        prev_peer_ready_ev,
+                        prev_recv_done_ev,
+                        xfer_link,
+                        next_ctrl_tx,
+                        vis_model,
+                        df_model,
+                        df_caches,
+                        df_snaps,
+                        active_w,
+                        aux_ready_w,
+                    );
+                })
+                .map_err(|e| format!("spawn gpu{} worker: {}", stage_idx, e))?;
+            workers.push(handle);
+        }
+
+        let total_kv_tokens = max_seq_per_slot * num_slots;
+        eprintln!(
+            "[glm5-pipeline] 4-GPU worker pipeline ONLINE: {} concurrent slots x {} max_seq = {} total KV tokens (max_chunk={}, async PCIe xfer, multi-user batching)",
+            num_slots, max_seq_per_slot, total_kv_tokens, max_chunk_tokens
+        );
+
+        Ok(Self {
+            tc,
+            vision_cfg,
+            image_token_id,
+            max_chunk_tokens,
+            max_seq_per_slot,
+            total_kv_tokens,
+            num_slots,
+            has_dflash2,
+            dflash2_sliding_window,
+            stage0_tx,
+            stage3_tx,
+            pool: Arc::new(SlotPool::new(num_slots)),
+            active_requests,
+            next_aux_seq: AtomicU64::new(1),
+            workers,
+        })
+    }
+
+    pub fn acquire_slot(&self) -> SlotLease {
+        self.acquire_slot_for_prompt(&[], false)
+    }
+
+    /// Acquire the free slot with the longest exact KV/KDA/DFlash2 prefix match for `prompt_ids`
+    /// (falling back to the least-recently-used slot on a miss).
+    pub fn acquire_slot_for_prompt(&self, prompt_ids: &[i32], want_dflash: bool) -> SlotLease {
+        let eff_dflash = want_dflash && self.has_dflash2;
+        let (slot_id, prefix_match, cache_state) =
+            self.pool.acquire_best(prompt_ids, eff_dflash, self.image_token_id);
+        self.active_requests.fetch_add(1, Ordering::Relaxed);
+        SlotLease {
+            pool: self.pool.clone(),
+            active_requests: self.active_requests.clone(),
+            meta: SlotMeta {
+                slot_id,
+                max_seq: self.max_seq_per_slot,
+                seq_len: 0,
+                pending_accept: 0,
+                ema_acc: 3.0,
+                ema_rej: 1.0,
+                cur_k: 5,
+                aux_seq: 0,
+            },
+            prefix_match,
+            cache_state,
+            committed: false,
+        }
+    }
+
+    pub fn save_snapshot(&self, slot_id: usize, ckpt_idx: usize) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.stage0_tx
+            .send(StageMsg::SaveSnapshot {
+                slot_id,
+                ckpt_idx,
+                ack: Some(tx),
+            })
+            .map_err(|_| "pipeline closed".to_string())?;
+        rx.recv().map_err(|_| "save snapshot ack dropped".to_string())??;
+        Ok(())
+    }
+
+    pub fn restore_snapshot(&self, slot_id: usize, ckpt_idx: usize) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.stage0_tx
+            .send(StageMsg::RestoreSnapshot {
+                slot_id,
+                ckpt_idx,
+                ack: Some(tx),
+            })
+            .map_err(|_| "pipeline closed".to_string())?;
+        rx.recv().map_err(|_| "restore snapshot ack dropped".to_string())??;
+        Ok(())
+    }
+
+    pub fn reset_slot(&self, slot: &mut SlotMeta) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.stage0_tx
+            .send(StageMsg::ResetSlot {
+                slot_id: slot.slot_id,
+                ack: Some(tx),
+            })
+            .map_err(|_| "pipeline closed".to_string())?;
+        rx.recv().map_err(|_| "reset ack dropped".to_string())??;
+        slot.seq_len = 0;
+        slot.pending_accept = 0;
+        slot.ema_acc = 3.0;
+        slot.ema_rej = 1.0;
+        slot.cur_k = 5;
+        Ok(())
+    }
+
+    pub fn flush_pending_kda(&self, slot: &mut SlotMeta) -> Result<(), String> {
+        if slot.pending_accept == 0 {
+            return Ok(());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.stage0_tx
+            .send(StageMsg::FlushPendingKda {
+                slot_id: slot.slot_id,
+                seq_len: slot.seq_len,
+                pending_accept: slot.pending_accept,
+                ack: Some(tx),
+            })
+            .map_err(|_| "pipeline closed".to_string())?;
+        rx.recv().map_err(|_| "flush ack dropped".to_string())??;
+        slot.pending_accept = 0;
+        Ok(())
+    }
+
+    /// Encode one or more prepared images on GPU 0 via the native SM80 `VisionEncoder`.
+    pub fn encode_images(&self, images: Vec<PreparedImage>) -> Result<Arc<DeviceBuf>, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.stage0_tx
+            .send(StageMsg::EncodeImages { images, reply: tx })
+            .map_err(|_| "pipeline closed".to_string())?;
+        rx.recv().map_err(|_| "vision encode reply dropped".to_string())?
+    }
+
+    /// Pipelined multi-chunk prefill across all 4 GPUs concurrently (supports optional spliced visual embeddings!).
+    /// Returns either `ForwardReply::Argmax([first_tok])` (greedy) or `ForwardReply::Logits(vec)` (sampling).
+    pub fn forward_prefill_pipelined(
+        &self,
+        slot: &mut SlotMeta,
+        prompt_ids: &[i32],
+        use_dflash: bool,
+        greedy: bool,
+    ) -> Result<ForwardReply, String> {
+        self.forward_prefill_pipelined_multimodal(slot, prompt_ids, None, use_dflash, greedy)
+    }
+
+    pub fn forward_prefill_pipelined_multimodal(
+        &self,
+        slot: &mut SlotMeta,
+        prompt_ids: &[i32],
+        visual_buf: Option<Arc<DeviceBuf>>,
+        use_dflash: bool,
+        greedy: bool,
+    ) -> Result<ForwardReply, String> {
+        let final_head = if greedy {
+            HeadMode::Argmax(1)
+        } else {
+            HeadMode::FullLogitsLast
+        };
+        self.forward_prefill_segment(slot, prompt_ids, visual_buf, use_dflash, final_head)
+    }
+
+    fn forward_prefill_segment(
+        &self,
+        slot: &mut SlotMeta,
+        prompt_ids: &[i32],
+        visual_buf: Option<Arc<DeviceBuf>>,
+        use_dflash: bool,
+        final_head: HeadMode,
+    ) -> Result<ForwardReply, String> {
+        if prompt_ids.is_empty() {
+            return Err("empty prompt".to_string());
+        }
+        if slot.pending_accept > 0 {
+            self.flush_pending_kda(slot)?;
+        }
+        let total_len = prompt_ids.len();
+        if slot.seq_len + total_len > slot.max_seq {
+            return Err(format!(
+                "KV cache overflow: {} + {} > {}",
+                slot.seq_len, total_len, slot.max_seq
+            ));
+        }
+
+        let expected_vis_tokens = visual_buf
+            .as_ref()
+            .map(|b| b.bytes / (self.tc.hidden_size * 2))
+            .unwrap_or(0);
+        if expected_vis_tokens > 0 {
+            let found_img_toks = prompt_ids.iter().filter(|&&id| id == self.image_token_id).count();
+            if found_img_toks != expected_vis_tokens {
+                return Err(format!(
+                    "image token count mismatch: prompt has {} placeholders, vision encoder produced {} tokens",
+                    found_img_toks, expected_vis_tokens
+                ));
+            }
+        }
+
+        let mut in_flight: VecDeque<Receiver<Result<ForwardReply, String>>> = VecDeque::new();
+        let mut cur_past = slot.seq_len;
+        let mut vis_cursor = 0usize;
+        let mut prev_need_aux = false;
+        let mut last_reply = ForwardReply::Ack;
+
+        for (ci, chunk) in prompt_ids.chunks(self.max_chunk_tokens).enumerate() {
+            let s = chunk.len();
+            let chunk_end = ci * self.max_chunk_tokens + s;
+            let is_last = chunk_end >= total_len;
+            let need_aux = use_dflash
+                && self.has_dflash2
+                && (chunk_end + self.dflash2_sliding_window >= total_len);
+
+            // Prevent concurrent overwrites of this slot's aux_tap_bufs on the final <=2 sliding-window chunks
+            if need_aux && prev_need_aux {
+                while let Some(rx) = in_flight.pop_front() {
+                    last_reply = rx.recv().map_err(|_| "pipeline reply dropped".to_string())??;
+                }
+            }
+
+            let mut chunk_splices: Vec<(usize, usize, usize)> = Vec::new();
+            if expected_vis_tokens > 0 {
+                let mut i = 0usize;
+                while i < s {
+                    if chunk[i] == self.image_token_id {
+                        let start = i;
+                        while i < s && chunk[i] == self.image_token_id {
+                            i += 1;
+                        }
+                        let cnt = i - start;
+                        chunk_splices.push((start, vis_cursor, cnt));
+                        vis_cursor += cnt;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            let chunk_vis_buf = if chunk_splices.is_empty() {
+                None
+            } else {
+                visual_buf.clone()
+            };
+
+            let head_mode = if is_last {
+                final_head
+            } else {
+                HeadMode::None
+            };
+
+            let (tx, rx) = mpsc::sync_channel(1);
+            let job = ForwardJob {
+                slot_id: slot.slot_id,
+                tokens: chunk.to_vec(),
+                s,
+                past_len: cur_past,
+                pending_accept: 0,
+                speculative_mode: false,
+                capture_aux: need_aux,
+                ingest_aux_prefill: need_aux,
+                advance_df_ctx_only: use_dflash && self.has_dflash2 && !need_aux,
+                aux_seq: 0,
+                spec_verify_drafts: None,
+                visual_buf: chunk_vis_buf,
+                visual_splices: chunk_splices,
+                head_mode,
+                reply: Some(tx),
+            };
+            self.stage0_tx
+                .send(StageMsg::Forward { job, in_ping: 0 })
+                .map_err(|_| "pipeline closed".to_string())?;
+            in_flight.push_back(rx);
+            cur_past += s;
+            prev_need_aux = need_aux;
+
+            // Keep up to 5 chunks in flight so all 4 GPUs stay 100% saturated without unbounded queuing
+            if in_flight.len() >= 5 {
+                if let Some(old_rx) = in_flight.pop_front() {
+                    last_reply = old_rx.recv().map_err(|_| "pipeline reply dropped".to_string())??;
+                }
+            }
+        }
+
+        while let Some(rx) = in_flight.pop_front() {
+            last_reply = rx.recv().map_err(|_| "pipeline reply dropped".to_string())??;
+        }
+        slot.seq_len = cur_past;
+        Ok(last_reply)
+    }
+
+    /// Single-token non-speculative decode step through the 4-GPU pipeline.
+    pub fn forward_decode_single(
+        &self,
+        slot: &mut SlotMeta,
+        tok: i32,
+        greedy: bool,
+    ) -> Result<ForwardReply, String> {
+        if slot.pending_accept > 0 {
+            self.flush_pending_kda(slot)?;
+        }
+        if slot.seq_len + 1 > slot.max_seq {
+            return Err("KV cache overflow".to_string());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let job = ForwardJob {
+            slot_id: slot.slot_id,
+            tokens: vec![tok],
+            s: 1,
+            past_len: slot.seq_len,
+            pending_accept: 0,
+            speculative_mode: false,
+            capture_aux: false,
+            ingest_aux_prefill: false,
+            advance_df_ctx_only: false,
+            aux_seq: 0,
+            spec_verify_drafts: None,
+            visual_buf: None,
+            visual_splices: Vec::new(),
+            head_mode: if greedy {
+                HeadMode::Argmax(1)
+            } else {
+                HeadMode::FullLogitsLast
+            },
+            reply: Some(tx),
+        };
+        self.stage0_tx
+            .send(StageMsg::Forward { job, in_ping: 0 })
+            .map_err(|_| "pipeline closed".to_string())?;
+        let rep = rx.recv().map_err(|_| "pipeline reply dropped".to_string())??;
+        slot.seq_len += 1;
+        Ok(rep)
+    }
+
+    /// Direct GPU-3 DFlash2 context ingest (optional `accept_len > 0`) + draft next 7 candidate tokens in 1 round-trip!
+    pub fn dflash2_ingest_and_draft(
+        &self,
+        slot_id: usize,
+        accept_len: usize,
+        next_anchor: Option<i32>,
+    ) -> Result<Vec<i32>, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.stage3_tx
+            .send(StageMsg::DFlash2IngestAndDraft {
+                slot_id,
+                accept_len,
+                next_anchor,
+                reply: tx,
+            })
+            .map_err(|_| "stage3 closed".to_string())?;
+        rx.recv().map_err(|_| "dflash2 reply dropped".to_string())?
+    }
+
+    /// Unified pipelined generation for one request on an acquired `SlotLease` (text-only convenience wrapper).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_slot<F, EosF>(
+        &self,
+        lease: &mut SlotLease,
+        prompt_ids: &[i32],
+        max_new: usize,
+        temperature: f32,
+        top_p: f32,
+        is_eos: EosF,
+        on_new_tokens: F,
+    ) -> Result<GenerateOutput, String>
+    where
+        F: FnMut(&[i32]) -> bool,
+        EosF: Fn(i32) -> bool,
+    {
+        self.generate_slot_multimodal(
+            lease,
+            prompt_ids,
+            Vec::new(),
+            max_new,
+            temperature,
+            top_p,
+            is_eos,
+            on_new_tokens,
+        )
+    }
+
+    /// Unified pipelined multimodal (text + images) generation with exact KV + KDA + DFlash2 prefix caching.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_slot_multimodal<F, EosF>(
+        &self,
+        lease: &mut SlotLease,
+        prompt_ids: &[i32],
+        images: Vec<PreparedImage>,
+        max_new: usize,
+        temperature: f32,
+        top_p: f32,
+        is_eos: EosF,
+        mut on_new_tokens: F,
+    ) -> Result<GenerateOutput, String>
+    where
+        F: FnMut(&[i32]) -> bool,
+        EosF: Fn(i32) -> bool,
+    {
+        let use_dflash = temperature <= 1e-5 && self.has_dflash2;
+        let greedy = temperature <= 1e-5;
+        let has_images = !images.is_empty() || prompt_ids.contains(&self.image_token_id);
+
+        // Verify the slot's prefix match is still valid for the exact `use_dflash` mode & `prompt_ids`
+        let pmatch = lease
+            .cache_state
+            .best_match(prompt_ids, use_dflash, self.image_token_id);
+        let matched = pmatch.matched_len();
+        lease.committed = false;
+
+        let t_pre = std::time::Instant::now();
+        match pmatch {
+            PrefixMatch::Live(m) => {
+                lease.cache_state.invalidate_above(m);
+                lease.meta.seq_len = m;
+                lease.meta.pending_accept = 0;
+                lease.meta.ema_acc = 3.0;
+                lease.meta.ema_rej = 1.0;
+                lease.meta.cur_k = 5;
+                eprintln!(
+                    "[prefix-cache] slot={} HIT Live ({}/{} tokens reused, prefill={})",
+                    lease.meta.slot_id,
+                    m,
+                    prompt_ids.len(),
+                    prompt_ids.len() - m
+                );
+            }
+            PrefixMatch::Ckpt(idx, m) => {
+                lease.cache_state.invalidate_above(m);
+                self.restore_snapshot(lease.meta.slot_id, idx)?;
+                lease.meta.seq_len = m;
+                lease.meta.pending_accept = 0;
+                lease.meta.ema_acc = 3.0;
+                lease.meta.ema_rej = 1.0;
+                lease.meta.cur_k = 5;
+                eprintln!(
+                    "[prefix-cache] slot={} HIT Ckpt[{}] ({}/{} tokens reused, prefill={})",
+                    lease.meta.slot_id,
+                    idx,
+                    m,
+                    prompt_ids.len(),
+                    prompt_ids.len() - m
+                );
+            }
+            PrefixMatch::None => {
+                lease.cache_state.clear_all();
+                self.reset_slot(&mut lease.meta)?;
+            }
+        }
+
+        let visual_buf = if !images.is_empty() {
+            Some(self.encode_images(images)?)
+        } else {
+            None
+        };
+
+        // Locate System+Tools preamble boundary (right after first `<|user|>` token) for ckpt[1] caching.
+        // Safe even for multimodal prompts because we ensure no image placeholder appears in `0..sys_end`.
+        let sys_end = prompt_ids
+            .iter()
+            .position(|&id| id == USER_ROLE_TOKEN_ID)
+            .map(|p| p + 1)
+            .filter(|&e| {
+                e >= 64
+                    && e < prompt_ids.len()
+                    && e > matched
+                    && !prompt_ids[..e].contains(&self.image_token_id)
+            });
+
+        let final_head = if greedy {
+            HeadMode::Argmax(1)
+        } else {
+            HeadMode::FullLogitsLast
+        };
+
+        let pre_rep = if let Some(se) = sys_end {
+            // Phase A: prefill up to system+tools boundary and snapshot ckpt[1]
+            self.forward_prefill_segment(
+                &mut lease.meta,
+                &prompt_ids[matched..se],
+                None,
+                use_dflash,
+                HeadMode::None,
+            )?;
+            self.save_snapshot(lease.meta.slot_id, 1)?;
+            lease.cache_state.ckpt_tokens[1] = prompt_ids[..se].to_vec();
+            lease.cache_state.ckpt_has_dflash[1] = use_dflash;
+
+            // Phase B: prefill remaining user/history suffix (with any images)
+            self.forward_prefill_segment(
+                &mut lease.meta,
+                &prompt_ids[se..],
+                visual_buf,
+                use_dflash,
+                final_head,
+            )?
+        } else {
+            self.forward_prefill_segment(
+                &mut lease.meta,
+                &prompt_ids[matched..],
+                visual_buf,
+                use_dflash,
+                final_head,
+            )?
+        };
+
+        // Save ckpt[0] (Prompt-End Snapshot) for pure-text prompts >= 32 tokens:
+        // gives 100% cache hit on the entire prior conversation even if client strips thinking traces!
+        if !has_images && prompt_ids.len() >= 32 {
+            self.save_snapshot(lease.meta.slot_id, 0)?;
+            lease.cache_state.ckpt_tokens[0] = prompt_ids.to_vec();
+            lease.cache_state.ckpt_has_dflash[0] = use_dflash;
+        }
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+        let mut fed_tokens: Vec<i32> = if !has_images {
+            let mut v = Vec::with_capacity(prompt_ids.len() + max_new);
+            v.extend_from_slice(prompt_ids);
+            v
+        } else {
+            Vec::new()
+        };
+
+        let mut gen_ids = Vec::with_capacity(max_new);
+        let mut finish_reason = "length";
+        let mut spec_steps = 0usize;
+        let mut total_accepted_drafts = 0usize;
+
+        if use_dflash {
+            let first_tok = match pre_rep {
+                ForwardReply::Argmax(v) => v[0],
+                _ => return Err("unexpected prefill reply".to_string()),
+            };
+            if is_eos(first_tok) {
+                finish_reason = "stop";
+            } else {
+                gen_ids.push(first_tok);
+                let should_continue = on_new_tokens(&[first_tok]) && gen_ids.len() < max_new;
+                if !should_continue {
+                    finish_reason = if gen_ids.len() >= max_new { "length" } else { "stop" };
+                } else {
+                    // Initial draft for first anchor token (0 ingest needed, prefill already ingested!)
+                    let mut anchor = first_tok;
+                    let mut drafts = self.dflash2_ingest_and_draft(lease.meta.slot_id, 0, Some(anchor))?;
+
+                    while gen_ids.len() < max_new {
+                        spec_steps += 1;
+                        // Calibrated load + acceptance-adaptive depth (K in 3..=7 -> S in 4..=8 CUDA Graphs!)
+                        let active = self.active_requests.load(Ordering::Relaxed);
+                        let ema_p = lease.meta.ema_acc / (lease.meta.ema_acc + lease.meta.ema_rej).max(1e-4);
+                        let k_ver = choose_adaptive_k(ema_p, lease.meta.cur_k, active, drafts.len().min(7));
+                        lease.meta.cur_k = k_ver;
+                        let b = k_ver + 1;
+                        if lease.meta.seq_len + b > lease.meta.max_seq {
+                            finish_reason = "length";
+                            break;
+                        }
+                        let mut verify_block = Vec::with_capacity(b);
+                        verify_block.push(anchor);
+                        verify_block.extend_from_slice(&drafts[..k_ver]);
+
+                        let aux_seq = self.next_aux_seq.fetch_add(1, Ordering::Relaxed);
+                        lease.meta.aux_seq = aux_seq;
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        let job = ForwardJob {
+                            slot_id: lease.meta.slot_id,
+                            tokens: verify_block.clone(),
+                            s: b,
+                            past_len: lease.meta.seq_len,
+                            pending_accept: lease.meta.pending_accept,
+                            speculative_mode: true,
+                            capture_aux: true,
+                            ingest_aux_prefill: false,
+                            advance_df_ctx_only: false,
+                            aux_seq,
+                            spec_verify_drafts: Some(drafts[..k_ver].to_vec()),
+                            visual_buf: None,
+                            visual_splices: Vec::new(),
+                            head_mode: HeadMode::Argmax(b),
+                            reply: Some(tx),
+                        };
+                        self.stage0_tx
+                            .send(StageMsg::Forward { job, in_ping: 0 })
+                            .map_err(|_| "pipeline closed".to_string())?;
+                        let (target_preds, pre_drafted) = match rx.recv().map_err(|_| "verify reply dropped".to_string())?? {
+                            ForwardReply::SpecVerifyAndDraft { target_preds, next_drafts } => (target_preds, Some(next_drafts)),
+                            ForwardReply::Argmax(v) => (v, None),
+                            _ => return Err("unexpected verify reply".to_string()),
+                        };
+
+                        let mut accepted_drafts = 0usize;
+                        let mut emitted = Vec::with_capacity(b);
+                        for i in 0..k_ver {
+                            if target_preds[i] == drafts[i] {
+                                emitted.push(drafts[i]);
+                                accepted_drafts += 1;
+                            } else {
+                                emitted.push(target_preds[i]);
+                                break;
+                            }
+                        }
+                        if accepted_drafts == k_ver {
+                            emitted.push(target_preds[k_ver]);
+                        }
+                        total_accepted_drafts += accepted_drafts;
+
+                        // Unbiased geometric MLE: E[acc] / (E[acc] + E[rej]) == p exactly for any K and any p!
+                        let rej = if accepted_drafts < k_ver { 1.0f32 } else { 0.0f32 };
+                        lease.meta.ema_acc = 0.80 * lease.meta.ema_acc + 0.20 * (accepted_drafts as f32);
+                        lease.meta.ema_rej = 0.80 * lease.meta.ema_rej + 0.20 * rej;
+
+                        let accept_len = accepted_drafts + 1;
+                        lease.meta.seq_len += accept_len;
+                        lease.meta.pending_accept = accept_len;
+                        if !has_images {
+                            fed_tokens.extend_from_slice(&verify_block[..accept_len]);
+                        }
+
+                        let mut chunk_emit = Vec::new();
+                        let mut hit_stop = false;
+                        for &t in &emitted {
+                            if is_eos(t) {
+                                finish_reason = "stop";
+                                hit_stop = true;
+                                break;
+                            }
+                            gen_ids.push(t);
+                            chunk_emit.push(t);
+                            if gen_ids.len() >= max_new {
+                                hit_stop = true;
+                                break;
+                            }
+                        }
+                        if !chunk_emit.is_empty() && !on_new_tokens(&chunk_emit) {
+                            hit_stop = true;
+                        }
+                        if hit_stop {
+                            break;
+                        }
+                        anchor = *emitted.last().unwrap();
+                        drafts = if let Some(nd) = pre_drafted {
+                            nd
+                        } else {
+                            self.dflash2_ingest_and_draft(lease.meta.slot_id, accept_len, Some(anchor))?
+                        };
+                    }
+                }
+            }
+        } else if greedy {
+            let mut next_tok = match pre_rep {
+                ForwardReply::Argmax(v) => v[0],
+                _ => return Err("unexpected greedy prefill reply".to_string()),
+            };
+            for step in 0..max_new {
+                if is_eos(next_tok) {
+                    finish_reason = "stop";
+                    break;
+                }
+                gen_ids.push(next_tok);
+                if !on_new_tokens(&[next_tok]) {
+                    break;
+                }
+                if step + 1 < max_new {
+                    next_tok = match self.forward_decode_single(&mut lease.meta, next_tok, true)? {
+                        ForwardReply::Argmax(v) => {
+                            if !has_images {
+                                fed_tokens.push(next_tok);
+                            }
+                            v[0]
+                        }
+                        _ => return Err("unexpected greedy decode reply".to_string()),
+                    };
+                }
+            }
+        } else {
+            let mut logits = match pre_rep {
+                ForwardReply::Logits(v) => v,
+                _ => return Err("unexpected sampling prefill reply".to_string()),
+            };
+            for step in 0..max_new {
+                let next_tok = sample_token(&logits, temperature, top_p);
+                if is_eos(next_tok) {
+                    finish_reason = "stop";
+                    break;
+                }
+                gen_ids.push(next_tok);
+                if !on_new_tokens(&[next_tok]) {
+                    break;
+                }
+                if step + 1 < max_new {
+                    logits = match self.forward_decode_single(&mut lease.meta, next_tok, false)? {
+                        ForwardReply::Logits(v) => {
+                            if !has_images {
+                                fed_tokens.push(next_tok);
+                            }
+                            v
+                        }
+                        _ => return Err("unexpected sampling decode reply".to_string()),
+                    };
+                }
+            }
+        }
+
+        // Flush any pending speculative KDA state and commit live prefix cache state for next turn!
+        if lease.meta.pending_accept > 0 {
+            self.flush_pending_kda(&mut lease.meta)?;
+        }
+        if !has_images && fed_tokens.len() == lease.meta.seq_len && !fed_tokens.is_empty() {
+            lease.cache_state.live_tokens = fed_tokens;
+            lease.cache_state.live_has_dflash = use_dflash;
+        } else {
+            lease.cache_state.live_tokens.clear();
+            lease.cache_state.live_has_dflash = false;
+        }
+        lease.committed = true;
+
+        Ok(GenerateOutput {
+            gen_ids,
+            finish_reason,
+            prefill_ms,
+            spec_steps,
+            accepted_drafts: total_accepted_drafts,
+            cached_tokens: matched,
+        })
+    }
+}
+
+impl Drop for PipelineEngine {
+    fn drop(&mut self) {
+        let _ = self.stage0_tx.send(StageMsg::Shutdown);
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_worker_loop(
+    stage_idx: usize,
+    is_first: bool,
+    is_last: bool,
+    st: StageRunner,
+    tc: TextConfig,
+    tap_layers: Option<Vec<usize>>,
+    recv_bufs: Option<[DeviceBuf; 2]>,
+    mut slot_states: Vec<Vec<LayerState>>,
+    slot_kda_snaps: Vec<[Vec<Option<KdaStateSnapshot>>; 2]>,
+    aux_targets: Vec<Vec<AuxDstTarget>>,
+    rx: Receiver<StageMsg>,
+    prev_free_tx: Option<[SyncSender<()>; 2]>,
+    prev_peer_ready_ev: Option<[Arc<CudaEvent>; 2]>,
+    prev_recv_done_ev: Option<[Arc<CudaEvent>; 2]>,
+    xfer_link: Option<XferLink>,
+    next_ctrl_tx: Option<SyncSender<StageMsg>>,
+    vision: Option<VisionEncoder>,
+    dflash2: Option<DFlash2Model>,
+    mut slot_df_caches: Vec<Option<DFlash2Cache>>,
+    mut slot_df_snaps: Vec<[Option<DFlash2Snapshot>; 2]>,
+    active_requests: Arc<AtomicUsize>,
+    aux_ready_seq: Arc<Vec<[AtomicU64; 3]>>,
+) {
+    if let Err(e) = st.stream.activate() {
+        eprintln!("[glm5-gpu{}] failed to activate stream: {}", st.dev, e);
+        return;
+    }
+
+    let num_slots = slot_states.len();
+    let mut slot_warmed_s1 = vec![false; num_slots];
+    let mut slot_warmed_spec = vec![[false; 5]; num_slots];
+    let mut slot_graphs_s1: Vec<Option<CudaGraphExec>> = (0..num_slots).map(|_| None).collect();
+    let mut slot_graphs_spec: Vec<[Option<CudaGraphExec>; 5]> =
+        (0..num_slots).map(|_| [None, None, None, None, None]).collect();
+    let mut batch_warmed: HashSet<(usize, usize, usize, usize)> = HashSet::new();
+    let mut batch_graphs: HashMap<(usize, usize, usize, usize), CudaGraphExec> = HashMap::new();
+    let mut out_seq = 0usize;
+    let mut deferred: VecDeque<StageMsg> = VecDeque::new();
+
+    loop {
+        let mut msg = if let Some(m) = deferred.pop_front() {
+            m
+        } else {
+            match rx.recv() {
+                Ok(m) => m,
+                Err(_) => break,
+            }
+        };
+
+        // Stage 0 multi-user micro-batch coalescing under load (active >= 3):
+        // Pairs 2 concurrent decode requests (e.g. 2 x S=4 = S_tot=8) into ONE shared forward pass!
+        if is_first && active_requests.load(Ordering::Relaxed) >= 3 {
+            if let StageMsg::Forward { job, in_ping } = msg {
+                if job.speculative_mode && job.capture_aux && job.s <= 4 && matches!(job.head_mode, HeadMode::Argmax(_)) {
+                    let mut batch = vec![job];
+                    let mut total_s = batch[0].s;
+                    let deadline = std::time::Instant::now() + Duration::from_micros(1200);
+                    while batch.len() < 2 && total_s + 4 <= 8 {
+                        let next_opt = if let Ok(m2) = rx.try_recv() {
+                            Some(m2)
+                        } else {
+                            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                            if rem.is_zero() {
+                                None
+                            } else {
+                                rx.recv_timeout(rem).ok()
+                            }
+                        };
+                        match next_opt {
+                            Some(StageMsg::Forward { job: j2, in_ping: p2 }) => {
+                                let dup = batch.iter().any(|b| b.slot_id == j2.slot_id);
+                                if !dup
+                                    && j2.speculative_mode
+                                    && j2.capture_aux
+                                    && total_s + j2.s <= 8
+                                    && matches!(j2.head_mode, HeadMode::Argmax(_))
+                                {
+                                    total_s += j2.s;
+                                    batch.push(j2);
+                                } else {
+                                    deferred.push_back(StageMsg::Forward { job: j2, in_ping: p2 });
+                                    break;
+                                }
+                            }
+                            Some(other) => {
+                                deferred.push_back(other);
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                    msg = if batch.len() >= 2 {
+                        StageMsg::ForwardBatch { jobs: batch, in_ping }
+                    } else {
+                        StageMsg::Forward { job: batch.pop().unwrap(), in_ping }
+                    };
+                } else {
+                    msg = StageMsg::Forward { job, in_ping };
+                }
+            }
+        }
+
+        match msg {
+            StageMsg::EncodeImages { images, reply } => {
+                let res = (|| -> Result<Arc<DeviceBuf>, String> {
+                    let vis = vision
+                        .as_ref()
+                        .ok_or_else(|| "vision encoder not loaded on GPU 0".to_string())?;
+                    let buf = vis.encode_images(&st.stream, &st.cublas, &images)?;
+                    Ok(Arc::new(buf))
+                })();
+                let _ = reply.send(res);
+            }
+            StageMsg::Shutdown => {
+                if let Some(ref xl) = xfer_link {
+                    let _ = xl.tx.send(None);
+                }
+                if let Some(ref ntx) = next_ctrl_tx {
+                    let _ = ntx.send(StageMsg::Shutdown);
+                }
+                break;
+            }
+            StageMsg::ResetSlot { slot_id, ack } => {
+                let mut res = st.stream.activate();
+                if res.is_ok() {
+                    for ls in &mut slot_states[slot_id] {
+                        let r = match ls {
+                            LayerState::Kda(k) => k.reset(),
+                            LayerState::Dsa(d) => d.reset(),
+                        };
+                        if let Err(e) = r {
+                            res = Err(e);
+                            break;
+                        }
+                    }
+                    if res.is_ok() {
+                        res = st.stream.sync();
+                    }
+                }
+                if is_last {
+                    if let Some(ref mut dfc) = slot_df_caches[slot_id] {
+                        dfc.reset();
+                    }
+                    if let Some(tx) = ack {
+                        let _ = tx.send(res);
+                    }
+                } else if let Some(ref ntx) = next_ctrl_tx {
+                    if res.is_err() {
+                        if let Some(tx) = ack {
+                            let _ = tx.send(res);
+                        }
+                    } else {
+                        let _ = ntx.send(StageMsg::ResetSlot { slot_id, ack });
+                    }
+                }
+            }
+            StageMsg::SaveSnapshot { slot_id, ckpt_idx, ack } => {
+                let res = (|| -> Result<(), String> {
+                    st.stream.activate()?;
+                    for (li, ls) in slot_states[slot_id].iter().enumerate() {
+                        if let (LayerState::Kda(k), Some(ref snap)) =
+                            (ls, &slot_kda_snaps[slot_id][ckpt_idx][li])
+                        {
+                            k.save_to(snap)?;
+                        }
+                    }
+                    if is_last {
+                        if let (Some(ref dfc), Some(ref mut df_snap)) =
+                            (&slot_df_caches[slot_id], &mut slot_df_snaps[slot_id][ckpt_idx])
+                        {
+                            dfc.save_to(df_snap)?;
+                        }
+                    }
+                    st.stream.sync()
+                })();
+                if is_last {
+                    if let Some(tx) = ack {
+                        let _ = tx.send(res);
+                    }
+                } else if let Some(ref ntx) = next_ctrl_tx {
+                    if res.is_err() {
+                        if let Some(tx) = ack {
+                            let _ = tx.send(res);
+                        }
+                    } else {
+                        let _ = ntx.send(StageMsg::SaveSnapshot { slot_id, ckpt_idx, ack });
+                    }
+                }
+            }
+            StageMsg::RestoreSnapshot { slot_id, ckpt_idx, ack } => {
+                let res = (|| -> Result<(), String> {
+                    st.stream.activate()?;
+                    for (li, ls) in slot_states[slot_id].iter_mut().enumerate() {
+                        if let (LayerState::Kda(k), Some(ref snap)) =
+                            (ls, &slot_kda_snaps[slot_id][ckpt_idx][li])
+                        {
+                            k.restore_from(snap)?;
+                        }
+                    }
+                    if is_last {
+                        if let (Some(ref mut dfc), Some(ref df_snap)) =
+                            (&mut slot_df_caches[slot_id], &slot_df_snaps[slot_id][ckpt_idx])
+                        {
+                            dfc.restore_from(df_snap)?;
+                        }
+                    }
+                    st.stream.sync()
+                })();
+                if is_last {
+                    if let Some(tx) = ack {
+                        let _ = tx.send(res);
+                    }
+                } else if let Some(ref ntx) = next_ctrl_tx {
+                    if res.is_err() {
+                        if let Some(tx) = ack {
+                            let _ = tx.send(res);
+                        }
+                    } else {
+                        let _ = ntx.send(StageMsg::RestoreSnapshot { slot_id, ckpt_idx, ack });
+                    }
+                }
+            }
+            StageMsg::FlushPendingKda {
+                slot_id,
+                seq_len,
+                pending_accept,
+                ack,
+            } => {
+                let res = (|| -> Result<(), String> {
+                    st.stream.activate()?;
+                    let h_i = tc.linear_num_heads as i32;
+                    let hd_i = tc.linear_head_dim as i32;
+                    let qkv_i = h_i * hd_i;
+                    let ksz = tc.linear_conv_kernel_dim as i32;
+                    let params: [i32; 2] = [seq_len as i32, pending_accept as i32];
+                    let p_bytes = unsafe { std::slice::from_raw_parts(params.as_ptr() as *const u8, 8) };
+                    st.scratch.d_step_params.copy_from_host_async(p_bytes)?;
+                    let d_prev = unsafe { st.scratch.d_step_params.as_i32_ptr().add(1) };
+                    for (li, lw) in st.layers.iter().enumerate() {
+                        if let (AttnWeights::Kda(kda), LayerState::Kda(kst)) =
+                            (&lw.attn, &mut slot_states[slot_id][li])
+                        {
+                            check(
+                                unsafe {
+                                    glm5_kernels::glm5_causal_conv1d_silu_qkv_spec_d_bf16(
+                                        st.scratch.qkv_fused.as_ptr(),
+                                        kda.q_conv1d.as_ptr(),
+                                        kda.k_conv1d.as_ptr(),
+                                        kda.v_conv1d.as_ptr(),
+                                        kst.conv_q.as_mut_ptr(),
+                                        kst.conv_k.as_mut_ptr(),
+                                        kst.conv_v.as_mut_ptr(),
+                                        kst.conv_hist_q.as_mut_ptr(),
+                                        kst.conv_hist_k.as_mut_ptr(),
+                                        kst.conv_hist_v.as_mut_ptr(),
+                                        d_prev,
+                                        st.scratch.qkv_d.as_mut_ptr(),
+                                        st.scratch.qkv_e.as_mut_ptr(),
+                                        st.scratch.qkv_f.as_mut_ptr(),
+                                        0,
+                                        qkv_i,
+                                        ksz,
+                                    )
+                                },
+                                "flush_cqkv",
+                            )?;
+                            check(
+                                unsafe {
+                                    glm5_kernels::glm5_kda_recurrent_spec_d(
+                                        kst.pend_q.as_ptr(),
+                                        kst.pend_k.as_ptr(),
+                                        kst.pend_v.as_ptr(),
+                                        kst.pend_g.as_f32_ptr(),
+                                        kst.pend_beta.as_f32_ptr(),
+                                        d_prev,
+                                        st.scratch.qkv_d.as_ptr(),
+                                        st.scratch.qkv_e.as_ptr(),
+                                        st.scratch.qkv_f.as_ptr(),
+                                        st.scratch.g_f32.as_f32_ptr(),
+                                        st.scratch.beta_f32.as_f32_ptr(),
+                                        0,
+                                        kst.recurrent.as_f32_mut_ptr(),
+                                        st.scratch.qkv_c.as_mut_ptr(),
+                                        h_i,
+                                        hd_i,
+                                    )
+                                },
+                                "flush_kda_rec",
+                            )?;
+                        }
+                    }
+                    st.stream.sync()
+                })();
+                if is_last {
+                    if let Some(tx) = ack {
+                        let _ = tx.send(res);
+                    }
+                } else if let Some(ref ntx) = next_ctrl_tx {
+                    if res.is_err() {
+                        if let Some(tx) = ack {
+                            let _ = tx.send(res);
+                        }
+                    } else {
+                        let _ = ntx.send(StageMsg::FlushPendingKda {
+                            slot_id,
+                            seq_len,
+                            pending_accept,
+                            ack,
+                        });
+                    }
+                }
+            }
+            StageMsg::DFlash2IngestAndDraft {
+                slot_id,
+                accept_len,
+                next_anchor,
+                reply,
+            } => {
+                let res = (|| -> Result<Vec<i32>, String> {
+                    let df = dflash2.as_ref().ok_or("DFlash2 not loaded")?;
+                    let dfc = slot_df_caches[slot_id]
+                        .as_mut()
+                        .ok_or("DFlash2 cache missing")?;
+                    st.stream.activate()?;
+                    if accept_len > 0 {
+                        df.pack_and_ingest_context_kv(&st.stream, &st.cublas, dfc, accept_len)?;
+                    }
+                    if let Some(anchor) = next_anchor {
+                        df.draft_block(
+                            &st.stream,
+                            &st.cublas,
+                            st.lm_head.as_ref().unwrap(),
+                            dfc,
+                            anchor,
+                        )
+                    } else {
+                        st.stream.sync()?;
+                        Ok(Vec::new())
+                    }
+                })();
+                let _ = reply.send(res);
+            }
+            StageMsg::Forward { job, in_ping } => {
+                let stream_bytes = job.s * tc.hc_mult * tc.hidden_size * 2;
+                let res = (|| -> Result<Option<ForwardReply>, String> {
+                    st.stream.activate()?;
+
+                    // 1. Wait on GPU peer event -> async D2D copy from recv_bufs -> record recv_done_ev -> release ping (ZERO host sync!)
+                    if !is_first {
+                        if let Some(ref pevs) = prev_peer_ready_ev {
+                            pevs[in_ping].wait_on(&st.stream)?;
+                        }
+                        let rb = &recv_bufs.as_ref().unwrap()[in_ping];
+                        check(
+                            unsafe {
+                                glm5_kernels::glm5_memcpy_d2d_async(
+                                    st.scratch.streams_a.as_mut_ptr(),
+                                    rb.as_ptr(),
+                                    stream_bytes,
+                                )
+                            },
+                            "pipe_recv_d2d",
+                        )?;
+                        if let Some(ref revs) = prev_recv_done_ev {
+                            revs[in_ping].record(&st.stream)?;
+                        }
+                        if let Some(ref ptx) = prev_free_tx {
+                            let _ = ptx[in_ping].send(());
+                        }
+                    } else if job.s <= 8 {
+                        let mut v = [0i32; 8];
+                        for (idx, &t) in job.tokens.iter().take(8).enumerate() {
+                            v[idx] = t;
+                        }
+                        check(
+                            unsafe {
+                                glm5_kernels::glm5_write_i32_8(
+                                    st.d_tokens.as_ref().unwrap().as_i32_mut_ptr(),
+                                    job.s as i32,
+                                    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                                )
+                            },
+                            "pipe_write_tokens",
+                        )?;
+                    } else {
+                        let tok_bytes = unsafe {
+                            std::slice::from_raw_parts(job.tokens.as_ptr() as *const u8, job.s * 4)
+                        };
+                        st.d_tokens.as_ref().unwrap().copy_from_host_async(tok_bytes)?;
+                    }
+
+                    // 2. Upload [past_len, pending_accept] by-value on stream (ZERO pageable H2D sync!)
+                    let prev_acc = if job.speculative_mode {
+                        job.pending_accept as i32
+                    } else {
+                        0
+                    };
+                    check(
+                        unsafe {
+                            glm5_kernels::glm5_write_i32_2(
+                                st.scratch.d_step_params.as_i32_mut_ptr(),
+                                job.past_len as i32,
+                                prev_acc,
+                            )
+                        },
+                        "pipe_write_params",
+                    )?;
+
+                    let include_head_argmax = match job.head_mode {
+                        HeadMode::Argmax(n) => Some(n),
+                        _ => None,
+                    };
+
+                    let use_graph_s1 = !job.speculative_mode
+                        && !job.capture_aux
+                        && job.visual_buf.is_none()
+                        && job.s == 1
+                        && include_head_argmax == Some(1);
+                    let spec_slot = if job.speculative_mode
+                        && job.capture_aux
+                        && job.visual_buf.is_none()
+                        && include_head_argmax == Some(job.s)
+                    {
+                        if (4..=8).contains(&job.s) {
+                            Some(job.s - 4)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    // 3. Lazy per-slot CUDA Graph capture (after 1 eager warmup!)
+                    let sid = job.slot_id;
+                    if use_graph_s1 && slot_warmed_s1[sid] && slot_graphs_s1[sid].is_none() {
+                        st.stream.sync()?;
+                        let g = capture_graph(&st.stream, || {
+                            Glm5Engine::run_stage_body_raw(
+                                &st,
+                                is_first,
+                                is_last,
+                                &tc,
+                                tap_layers.as_deref(),
+                                &mut slot_states[sid],
+                                1,
+                                false,
+                                false,
+                                Some(1),
+                                0,
+                                Phase::Decode,
+                                None,
+                                None,
+                            )
+                        })?;
+                        slot_graphs_s1[sid] = Some(g);
+                    }
+                    if let Some(si) = spec_slot {
+                        if slot_warmed_spec[sid][si] && slot_graphs_spec[sid][si].is_none() {
+                            st.stream.sync()?;
+                            let g = capture_graph(&st.stream, || {
+                                Glm5Engine::run_stage_body_raw(
+                                    &st,
+                                    is_first,
+                                    is_last,
+                                    &tc,
+                                    tap_layers.as_deref(),
+                                    &mut slot_states[sid],
+                                    job.s,
+                                    true,
+                                    true,
+                                    Some(job.s),
+                                    0,
+                                    Phase::Decode,
+                                    None,
+                                    None,
+                                )
+                            })?;
+                            slot_graphs_spec[sid][si] = Some(g);
+                        }
+                    }
+
+                    // 4. Launch graph or eager body
+                    let vis_arg = job
+                        .visual_buf
+                        .as_deref()
+                        .map(|b| (b, job.visual_splices.as_slice()));
+                    if use_graph_s1 && slot_graphs_s1[sid].is_some() {
+                        slot_graphs_s1[sid].as_ref().unwrap().launch(&st.stream)?;
+                    } else if let Some(si) =
+                        spec_slot.filter(|&si| slot_graphs_spec[sid][si].is_some())
+                    {
+                        slot_graphs_spec[sid][si]
+                            .as_ref()
+                            .unwrap()
+                            .launch(&st.stream)?;
+                    } else {
+                        Glm5Engine::run_stage_body_raw(
+                            &st,
+                            is_first,
+                            is_last,
+                            &tc,
+                            tap_layers.as_deref(),
+                            &mut slot_states[sid],
+                            job.s,
+                            job.speculative_mode,
+                            job.capture_aux,
+                            include_head_argmax,
+                            0,
+                            if job.s > 8 { Phase::Prefill } else { Phase::Decode },
+                            vis_arg,
+                            None,
+                        )?;
+                    }
+
+                    if use_graph_s1 {
+                        slot_warmed_s1[sid] = true;
+                    }
+                    if let Some(si) = spec_slot {
+                        slot_warmed_spec[sid][si] = true;
+                    }
+
+                    // 5. Stage 3 handles local aux tap copy + prefill DFlash2 KV ingest + reply;
+                    //    Stages 0..2 stage outputs via fast D2D (25 us) to dedicated PCIe transfer thread!
+                    let tap_bytes = job.s * tc.hidden_size * 2;
+                    if is_last {
+                        if job.capture_aux {
+                            for (local_slot, tgt) in aux_targets[sid].iter().enumerate() {
+                                check(
+                                    unsafe {
+                                        glm5_kernels::glm5_memcpy_d2d_async(
+                                            tgt.dst_ptr as *mut c_void,
+                                            st.scratch.aux_slots[local_slot].as_ptr(),
+                                            tap_bytes,
+                                        )
+                                    },
+                                    "pipe_aux_d2d",
+                                )?;
+                            }
+                        }
+                        if let (Some(ref df), Some(ref mut dfc)) =
+                            (&dflash2, &mut slot_df_caches[sid])
+                        {
+                            if job.ingest_aux_prefill {
+                                df.pack_and_ingest_context_kv(&st.stream, &st.cublas, dfc, job.s)?;
+                            } else if job.advance_df_ctx_only {
+                                dfc.ctx_len += job.s;
+                            }
+                        }
+                        let rep = match job.head_mode {
+                            HeadMode::None => {
+                                st.stream.sync()?;
+                                ForwardReply::Ack
+                            }
+                            HeadMode::Argmax(n) => {
+                                let mut ids = vec![0i32; n];
+                                let b = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        ids.as_mut_ptr() as *mut u8,
+                                        n * 4,
+                                    )
+                                };
+                                st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(b)?;
+                                st.stream.sync()?;
+                                // Fused GPU-3 Verify + DFlash2 Ingest + Draft (eliminates 1 CPU round-trip & queue wait!)
+                                if let (Some(ref ver_drafts), Some(ref df), Some(ref mut dfc)) =
+                                    (&job.spec_verify_drafts, &dflash2, &mut slot_df_caches[sid])
+                                {
+                                    let k_ver = ver_drafts.len();
+                                    let mut acc = 0usize;
+                                    let mut anchor = ids[0];
+                                    for i in 0..k_ver {
+                                        if ids[i] == ver_drafts[i] {
+                                            anchor = ver_drafts[i];
+                                            acc += 1;
+                                        } else {
+                                            anchor = ids[i];
+                                            break;
+                                        }
+                                    }
+                                    if acc == k_ver && k_ver < ids.len() {
+                                        anchor = ids[k_ver];
+                                    }
+                                    let accept_len = acc + 1;
+                                    if job.aux_seq > 0 {
+                                        for st_i in 0..stage_idx.min(3) {
+                                            while aux_ready_seq[sid][st_i].load(Ordering::Acquire) < job.aux_seq {
+                                                std::hint::spin_loop();
+                                            }
+                                        }
+                                    }
+                                    df.pack_and_ingest_context_kv(&st.stream, &st.cublas, dfc, accept_len)?;
+                                    let next_drafts = df.draft_block(
+                                        &st.stream,
+                                        &st.cublas,
+                                        st.lm_head.as_ref().unwrap(),
+                                        dfc,
+                                        anchor,
+                                    )?;
+                                    ForwardReply::SpecVerifyAndDraft {
+                                        target_preds: ids,
+                                        next_drafts,
+                                    }
+                                } else {
+                                    ForwardReply::Argmax(ids)
+                                }
+                            }
+                            HeadMode::FullLogitsLast => {
+                                let last_tok_ptr = unsafe {
+                                    (st.scratch.normed.as_ptr() as *const u8)
+                                        .add((job.s - 1) * tc.hidden_size * 2)
+                                        as *const c_void
+                                };
+                                let d_logits = st.d_logits.as_ref().unwrap();
+                                check(
+                                    unsafe {
+                                        glm5_kernels::glm5_linear_bf16_to_f32(
+                                            st.cublas.raw,
+                                            last_tok_ptr,
+                                            st.lm_head.as_ref().unwrap().as_ptr(),
+                                            d_logits.as_f32_mut_ptr(),
+                                            1,
+                                            tc.vocab_size as i32,
+                                            tc.hidden_size as i32,
+                                        )
+                                    },
+                                    "pipe_lm_head",
+                                )?;
+                                let mut logits = vec![0.0f32; tc.vocab_size];
+                                let lb = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        logits.as_mut_ptr() as *mut u8,
+                                        tc.vocab_size * 4,
+                                    )
+                                };
+                                d_logits.copy_to_host_async(lb)?;
+                                st.stream.sync()?;
+                                ForwardReply::Logits(logits)
+                            }
+                        };
+                        Ok(Some(rep))
+                    } else {
+                        // Upstream stage: async D2D copy into ping-pong send_bufs -> record send_ready_ev (ZERO host sync!)
+                        if let Some(ref xl) = xfer_link {
+                            let out_ping = out_seq & 1;
+                            if xl.send_free_rx[out_ping].recv().is_err() {
+                                return Err("xfer channel closed".to_string());
+                            }
+                            xl.xfer_done_ev[out_ping].wait_on(&st.stream)?;
+                            check(
+                                unsafe {
+                                    glm5_kernels::glm5_memcpy_d2d_async(
+                                        xl.send_bufs[out_ping].as_mut_ptr(),
+                                        st.scratch.streams_a.as_ptr(),
+                                        stream_bytes,
+                                    )
+                                },
+                                "pipe_stage_send_d2d",
+                            )?;
+                            if job.capture_aux {
+                                for (k, buf) in xl.aux_send_bufs[out_ping].iter().enumerate() {
+                                    check(
+                                        unsafe {
+                                            glm5_kernels::glm5_memcpy_d2d_async(
+                                                buf.as_mut_ptr(),
+                                                st.scratch.aux_slots[k].as_ptr(),
+                                                tap_bytes,
+                                            )
+                                        },
+                                        "pipe_aux_send_d2d",
+                                    )?;
+                                }
+                            }
+                            xl.send_ready_ev[out_ping].record(&st.stream)?;
+                        }
+                        Ok(None)
+                    }
+                })();
+
+                match res {
+                    Ok(Some(rep)) => {
+                        if let Some(tx) = job.reply {
+                            let _ = tx.send(Ok(rep));
+                        }
+                    }
+                    Ok(None) => {
+                        if let Some(ref xl) = xfer_link {
+                            let out_ping = out_seq & 1;
+                            out_seq += 1;
+                            let tap_bytes = job.s * tc.hidden_size * 2;
+                            let _ = xl.tx.send(Some(XferJob {
+                                payload: XferPayload::Single(job),
+                                ping: out_ping,
+                                stream_bytes,
+                                tap_bytes,
+                            }));
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(tx) = job.reply {
+                            let _ = tx.send(Err(e));
+                        }
+                    }
+                }
+            }
+            StageMsg::ForwardBatch { jobs, in_ping } => {
+                let total_s: usize = jobs.iter().map(|j| j.s).sum();
+                let stream_bytes = total_s * tc.hc_mult * tc.hidden_size * 2;
+                let tap_bytes = total_s * tc.hidden_size * 2;
+                let hidden_bytes = tc.hidden_size * 2;
+                let slices: Vec<BatchSlice> = jobs.iter().map(|j| BatchSlice { slot_id: j.slot_id, s: j.s }).collect();
+
+                let res = (|| -> Result<Option<Vec<i32>>, String> {
+                    st.stream.activate()?;
+
+                    if !is_first {
+                        if let Some(ref pevs) = prev_peer_ready_ev {
+                            pevs[in_ping].wait_on(&st.stream)?;
+                        }
+                        let rb = &recv_bufs.as_ref().unwrap()[in_ping];
+                        check(
+                            unsafe {
+                                glm5_kernels::glm5_memcpy_d2d_async(
+                                    st.scratch.streams_a.as_mut_ptr(),
+                                    rb.as_ptr(),
+                                    stream_bytes,
+                                )
+                            },
+                            "pipe_batch_recv_d2d",
+                        )?;
+                        if let Some(ref revs) = prev_recv_done_ev {
+                            revs[in_ping].record(&st.stream)?;
+                        }
+                        if let Some(ref ptx) = prev_free_tx {
+                            let _ = ptx[in_ping].send(());
+                        }
+                    } else {
+                        let mut v = [0i32; 8];
+                        let mut idx = 0usize;
+                        for j in &jobs {
+                            for &t in &j.tokens {
+                                if idx < 8 {
+                                    v[idx] = t;
+                                }
+                                idx += 1;
+                            }
+                        }
+                        check(
+                            unsafe {
+                                glm5_kernels::glm5_write_i32_8(
+                                    st.d_tokens.as_ref().unwrap().as_i32_mut_ptr(),
+                                    total_s as i32,
+                                    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                                )
+                            },
+                            "pipe_batch_write_tokens",
+                        )?;
+                    }
+
+                    // Upload [past_len_0, prev_acc_0, past_len_1, prev_acc_1] by-value on stream
+                    let mut p = [0i32; 4];
+                    for (bi, j) in jobs.iter().take(2).enumerate() {
+                        p[bi * 2] = j.past_len as i32;
+                        p[bi * 2 + 1] = j.pending_accept as i32;
+                    }
+                    check(
+                        unsafe {
+                            glm5_kernels::glm5_write_i32_4(
+                                st.scratch.d_step_params.as_i32_mut_ptr(),
+                                p[0], p[1], p[2], p[3],
+                            )
+                        },
+                        "pipe_batch_write_params",
+                    )?;
+
+                    // Lazy per-pair CUDA Graph capture for 2-user ForwardBatch (eliminates ~5ms eager launch overhead!)
+                    let batch_key = if slices.len() == 2 {
+                        Some((slices[0].slot_id, slices[0].s, slices[1].slot_id, slices[1].s))
+                    } else {
+                        None
+                    };
+                    if let Some(bk) = batch_key {
+                        if batch_warmed.contains(&bk) && !batch_graphs.contains_key(&bk) {
+                            st.stream.sync()?;
+                            let g = capture_graph(&st.stream, || {
+                                Glm5Engine::run_stage_batch_body(
+                                    &st,
+                                    is_first,
+                                    is_last,
+                                    &tc,
+                                    tap_layers.as_deref(),
+                                    &mut slot_states,
+                                    &slices,
+                                    total_s,
+                                    true,
+                                )
+                            })?;
+                            batch_graphs.insert(bk, g);
+                        }
+                    }
+                    if let Some(g) = batch_key.and_then(|bk| batch_graphs.get(&bk)) {
+                        g.launch(&st.stream)?;
+                    } else {
+                        Glm5Engine::run_stage_batch_body(
+                            &st,
+                            is_first,
+                            is_last,
+                            &tc,
+                            tap_layers.as_deref(),
+                            &mut slot_states,
+                            &slices,
+                            total_s,
+                            true,
+                        )?;
+                    }
+                    if let Some(bk) = batch_key {
+                        batch_warmed.insert(bk);
+                    }
+
+                    if is_last {
+                        // Scatter local aux taps per user
+                        let mut tok_off = 0usize;
+                        for j in &jobs {
+                            let u_bytes = j.s * hidden_bytes;
+                            for (local_slot, tgt) in aux_targets[j.slot_id].iter().enumerate() {
+                                let src = unsafe {
+                                    (st.scratch.aux_slots[local_slot].as_ptr() as *const u8)
+                                        .add(tok_off * hidden_bytes)
+                                        as *const c_void
+                                };
+                                check(
+                                    unsafe {
+                                        glm5_kernels::glm5_memcpy_d2d_async(
+                                            tgt.dst_ptr as *mut c_void,
+                                            src,
+                                            u_bytes,
+                                        )
+                                    },
+                                    "pipe_batch_aux_d2d",
+                                )?;
+                            }
+                            tok_off += j.s;
+                        }
+                        let mut ids = vec![0i32; total_s];
+                        let b = unsafe {
+                            std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, total_s * 4)
+                        };
+                        st.d_argmax_ids.as_ref().unwrap().copy_to_host_async(b)?;
+                        st.stream.sync()?;
+                        Ok(Some(ids))
+                    } else {
+                        if let Some(ref xl) = xfer_link {
+                            let out_ping = out_seq & 1;
+                            if xl.send_free_rx[out_ping].recv().is_err() {
+                                return Err("xfer channel closed".to_string());
+                            }
+                            xl.xfer_done_ev[out_ping].wait_on(&st.stream)?;
+                            check(
+                                unsafe {
+                                    glm5_kernels::glm5_memcpy_d2d_async(
+                                        xl.send_bufs[out_ping].as_mut_ptr(),
+                                        st.scratch.streams_a.as_ptr(),
+                                        stream_bytes,
+                                    )
+                                },
+                                "pipe_batch_send_d2d",
+                            )?;
+                            for (k, buf) in xl.aux_send_bufs[out_ping].iter().enumerate() {
+                                check(
+                                    unsafe {
+                                        glm5_kernels::glm5_memcpy_d2d_async(
+                                            buf.as_mut_ptr(),
+                                            st.scratch.aux_slots[k].as_ptr(),
+                                            tap_bytes,
+                                        )
+                                    },
+                                    "pipe_batch_aux_send_d2d",
+                                )?;
+                            }
+                            xl.send_ready_ev[out_ping].record(&st.stream)?;
+                        }
+                        Ok(None)
+                    }
+                })();
+
+                match res {
+                    Ok(Some(all_ids)) => {
+                        let mut off = 0usize;
+                        for j in jobs {
+                            let slice = all_ids[off..off + j.s].to_vec();
+                            off += j.s;
+                            // Fused GPU-3 Verify + DFlash2 Ingest + Draft per user in ForwardBatch,
+                            // replying to user 0 IMMEDIATELY before drafting user 1 (pipelining GPU 0 with GPU 3)!
+                            let rep = if let (Some(ref ver_drafts), Some(ref df), Some(ref mut dfc)) =
+                                (&j.spec_verify_drafts, &dflash2, &mut slot_df_caches[j.slot_id])
+                            {
+                                let k_ver = ver_drafts.len();
+                                let mut acc = 0usize;
+                                let mut anchor = slice[0];
+                                for i in 0..k_ver {
+                                    if slice[i] == ver_drafts[i] {
+                                        anchor = ver_drafts[i];
+                                        acc += 1;
+                                    } else {
+                                        anchor = slice[i];
+                                        break;
+                                    }
+                                }
+                                if acc == k_ver && k_ver < slice.len() {
+                                    anchor = slice[k_ver];
+                                }
+                                let accept_len = acc + 1;
+                                if j.aux_seq > 0 {
+                                    for st_i in 0..stage_idx.min(3) {
+                                        while aux_ready_seq[j.slot_id][st_i].load(Ordering::Acquire) < j.aux_seq {
+                                            std::hint::spin_loop();
+                                        }
+                                    }
+                                }
+                                (|| -> Result<ForwardReply, String> {
+                                    st.stream.activate()?;
+                                    df.pack_and_ingest_context_kv(&st.stream, &st.cublas, dfc, accept_len)?;
+                                    let next_drafts = df.draft_block(
+                                        &st.stream,
+                                        &st.cublas,
+                                        st.lm_head.as_ref().unwrap(),
+                                        dfc,
+                                        anchor,
+                                    )?;
+                                    Ok(ForwardReply::SpecVerifyAndDraft {
+                                        target_preds: slice,
+                                        next_drafts,
+                                    })
+                                })()
+                            } else {
+                                Ok(ForwardReply::Argmax(slice))
+                            };
+                            if let Some(tx) = j.reply {
+                                let _ = tx.send(rep);
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        if let Some(ref xl) = xfer_link {
+                            let out_ping = out_seq & 1;
+                            out_seq += 1;
+                            let _ = xl.tx.send(Some(XferJob {
+                                payload: XferPayload::Batch(jobs),
+                                ping: out_ping,
+                                stream_bytes,
+                                tap_bytes,
+                            }));
+                        }
+                    }
+                    Err(e) => {
+                        for j in jobs {
+                            if let Some(tx) = j.reply {
+                                let _ = tx.send(Err(e.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_slot_cache_state_matching_and_invalidation() {
+        const IMG: i32 = 154854;
+        let mut st = SlotCacheState::default();
+        st.ckpt_tokens[1] = vec![1, 2, 3, 4];
+        st.ckpt_has_dflash[1] = true;
+        st.ckpt_tokens[0] = vec![1, 2, 3, 4, 5, 6, 7];
+        st.ckpt_has_dflash[0] = true;
+        st.live_tokens = vec![1, 2, 3, 4, 5, 6, 7, 8, 9];
+        st.live_has_dflash = true;
+
+        // 1. Live hit beats ckpt[0] and ckpt[1]
+        assert_eq!(
+            st.best_match(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], true, IMG),
+            PrefixMatch::Live(9)
+        );
+        // 2. Exact full-length prompt cannot match (must leave >=1 suffix token)
+        assert_eq!(
+            st.best_match(&[1, 2, 3, 4, 5, 6, 7, 8, 9], true, IMG),
+            PrefixMatch::Ckpt(0, 7)
+        );
+        // 3. Thinking-stripped Turn 2 diverges after prompt_end -> hits ckpt[0]
+        assert_eq!(
+            st.best_match(&[1, 2, 3, 4, 5, 6, 7, 99, 100], true, IMG),
+            PrefixMatch::Ckpt(0, 7)
+        );
+        // 4. New chat with same system+tools preamble -> hits ckpt[1]
+        assert_eq!(
+            st.best_match(&[1, 2, 3, 4, 55, 66], true, IMG),
+            PrefixMatch::Ckpt(1, 4)
+        );
+        // 5. Image placeholder blocks matching at or past image token, while pure-text ckpt[1] before image still matches!
+        assert_eq!(
+            st.best_match(&[1, 2, 3, 4, 5, IMG, 7, 8, 9, 10], true, IMG),
+            PrefixMatch::Ckpt(1, 4)
+        );
+        assert_eq!(
+            st.best_match(&[1, 2, IMG, 4, 5, 6, 7, 8, 9, 10], true, IMG),
+            PrefixMatch::None
+        );
+        // 6. DFlash2 mismatch guard: state built without DFlash2 is only reused when !want_dflash
+        st.live_has_dflash = false;
+        assert_eq!(
+            st.best_match(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], true, IMG),
+            PrefixMatch::Ckpt(0, 7)
+        );
+        assert_eq!(
+            st.best_match(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], false, IMG),
+            PrefixMatch::Live(9)
+        );
+        // 7. Invalidation above write_pos preserves ckpt[1] (len 4 <= 4) and clears ckpt[0] (len 7 > 4) + live
+        st.invalidate_above(4);
+        assert!(st.live_tokens.is_empty());
+        assert!(st.ckpt_tokens[0].is_empty());
+        assert_eq!(st.ckpt_tokens[1], vec![1, 2, 3, 4]);
+    }
+}

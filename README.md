@@ -1,0 +1,155 @@
+# `glm53f-sm80` — Native Rust + CUDA SM80 Inference Engine for GLM-5.3-Flash
+
+A zero-Python, native **Rust + CUDA (`sm_80`)** multimodal inference engine built from scratch for **GLM-5.3-Flash (W4A16 INT4 MoE + Hybrid KDA/DSA + mHC + Native Vision ViT)** with native **DFlash2** block-diffusion speculative decoding on multi-GPU Ampere rigs (tested on **4× NVIDIA CMP 170HX 64 GiB**, PCIe Gen2 ×4, P2P disabled).
+
+## Highlights
+
+- **Zero Python runtime:** Single compiled Rust + native `sm_80` SASS binary (`glm53f-sm80`) serving an OpenAI-compatible multimodal + tool-calling HTTP/SSE API (`/v1/models`, `/v1/chat/completions` with text, `image_url`, `tools`/`tool_choice`/`tool_calls`/`role: "tool"`, `/v1/completions`).
+- **Native OpenAI Tool Calling & Exact Multi-Turn Prefix Caching (Coding-Agent Ready):**
+  - Full GLM-5.3 `chat_template.jinja` parity (`# Tools`, `tool_choice`, `<tool_call>`/`<arg_key>`/`<arg_value>` XML schema-aware parser, consecutive `role: "tool"` grouping & `tool_call_id` reordering, zero-leak incremental SSE `delta.tool_calls` streaming with `finish_reason: "tool_calls"`).
+  - Exact hybrid **DSA KV + KDA recurrent + DFlash2 ring-buffer** prefix caching across 3 levels per slot (`Live`, `Ckpt[0]` prompt-end snapshot so even thinking-stripped agent turns get ~99% hits, and `Ckpt[1]` system+tools preamble snapshot for instant hits on brand-new chats; reports `usage.prompt_tokens_details.cached_tokens`).
+  - Verified on a 26K-token coding-agent loop: **`6,870 ms → 309 ms` TTFT (`22.2×` speedup)** on thinking-stripped tool follow-ups (`ckpt[0]` hit) and **`142.6 ms` TTFT (`48.2×` speedup)** on full-history follow-ups (`Live` hit).
+- **Native SM80 Vision (`glm5_next_vision`, 24-layer BF16 ViT on GPU 0):**
+  - Pure-Rust `Glm5NextImageProcessor` (bit-exact `smart_resize` + bicubic + CLIP normalize + block-major patchify; supports PNG/JPEG/WebP/GIF/BMP via `data:image/...;base64,...`, file paths, or `http(s)://` URLs; single- and multi-image prompts).
+  - Register-pipelined Tensor Core FlashAttention-2 (`D=64`, bidirectional) + fused QKV/per-head RMSNorm/axial 2D RoPE + permuted Conv2d downsample + GELU/SwiGLU patch merger (`~15 ms` for `448×336` on GPU 0; `1.05 GiB` VRAM; optional `--no-vision`).
+- **Full-VRAM Auto KV Sizing — up to Full 1M (`1,048,576`) Context Window:**
+  - Auto-sizes KV cache to fill `--gpu-memory-utilization` (`3.21M` KV tokens at `util=0.95` with Vision + DFlash2 + prefix-cache snapshots on 4× 64 GiB = `802,816` ctx × 4 slots, or **full 1M context × 3 concurrent slots**).
+- **Custom Native `sm_80` Tensor Core Kernels (`cuda/glm5_kernels.cu`):**
+  - **Paired-Warp `PERM_X` + Direct-Atomic Marlin W4A16 MoE Decode:** **`1,502 GB/s`** cold HBM on real weights (**98.6%** of the 1,524 GB/s physical HBM2e ceiling), plus zero-spill `Marlin64` / `Marlin32` prefill.
+  - **Hybrid KDA Linear Attention:** 256-thread register-resident ping-pong-smem decode recurrence + Chunkwise Tensor Core (`C=32`) exact WY prefill.
+  - **DeepSeek Sparse Attention (DSA):** 128-pool `cp.async + ldmatrix` Tensor Core indexer + 4-pass parallel radix top-512 selector (supports >1M context), Tensor Core `mla_absorb_q` / `mla_unabsorb_v` (`1,500 GB/s`), and strided Split-K `FlashMLA-TC BK=32`.
+  - **Fused mHC + RMSNorm:** Tensor Core `mhc_fused_proj_sumsq_mma` + single-launch fused `Sinkhorn + collapse + RMSNorm` for decode, and cuBLAS Tensor Core `glm5_mhc_pre_norm` for prefill.
+  - **Native DFlash2 Drafter (`K=7`, `block_size=8`):** CUDA-Graphed `FlashGQA-TC`, fused `conv + add + rmsnorm`, fused context KV RoPE ring-store, single-pass register Top-K + 1-warp selector walk, fused directly with GPU-3 greedy verification.
+- **Zero-Sync Event-Chained 4-GPU Pipeline:** Optimal `13/11/11/10` layer split, cross-device `CudaEvent` chaining (zero mid-pipeline host syncs), dedicated async PCIe transfer streams with background `aux_tap` overlap, per-stage side-stream shared-expert overlap, unbiased geometric-MLE adaptive-K CUDA Graphs (`S=4..8`), and 2-user `ForwardBatch` CUDA Graphs under load.
+
+## Benchmarks (4× CMP 170HX 64 GiB vs `vLLM PP4 + DFlash2`)
+
+Measured with the identical OpenAI SSE suite ([tools/compare_engines.py](tools/compare_engines.py), greedy `temperature=0.0`, full raw JSONs in [evidence/](evidence/)):
+
+| Metric | `vLLM PP4` | **`glm53f-sm80` v7** | Result |
+|---|---:|---:|---|
+| **Cold Startup** | 864 s | **412.6 s** | **`2.09×` faster (WIN)** |
+| **Auto KV Pool (`util=0.95`)** | 1.92M tok (`262K` ctx) | **3.34M tok (`836K`×4 / `1M`×3)** | **`1.74×` larger / Full 1M ctx (WIN)** |
+| **`ctx_64k` Prefill (`needle=True`)** | 6,219 tok/s | **6,270 tok/s** | **`+0.8%` faster (WIN)** |
+| **`ctx_128k` Prefill (`needle=True`)** | 6,742 tok/s (19.3 s) | **6,687 tok/s (19.4 s)** | **Tie (`0.992×`)** |
+| **`2u` Concurrency Aggregate / TTFT** | 153.12 tok/s / 381 ms | **186.48 tok/s / 132.5 ms** | **`+21.8%` agg / `2.88×` TTFT (WIN)** |
+| **`4u` Concurrency Aggregate / TTFT** | 258.95 tok/s / 487 ms | **266.77 tok/s / 164.2 ms** | **`+3.0%` agg / `2.97×` TTFT (WIN)** |
+| **Short Decode (prose / code / JSON)** | 97.6 / 93.0 / 117.0 tok/s | **81.5 / 89.0 / 104.7 tok/s** | `0.84–0.96×` |
+| **Long Decode (16K / 64K / 128K)** | 135.4 / 120.5 / 138.8 tok/s | **112.3 / 104.1 / 118.0 tok/s** | `0.83–0.86×` (`needle=True`) |
+
+## Requirements
+
+- Linux x86_64 with NVIDIA GPU driver (`nvidia-smi`)
+- **NVIDIA CUDA Toolkit 12.x or 13.x** (`nvcc`, `cuobjdump`, `libcudart`, `libcublas`)
+- `make`, `g++`, `curl`
+- Rust toolchain (auto-installed via `rustup` by `./install.sh` if not already present)
+- 4× Ampere+ GPUs with ≥44 GiB VRAM each (for full HBM-resident GLM-5.3-Flash W4A16)
+- Local model checkpoints (can be downloaded automatically by `./install.sh`):
+  - **Target model (177.7 GiB, W4A16 INT4 + BF16 Vision):** [`canada-quant/GLM-5.3-Flash-W4A16-MTP`](https://huggingface.co/canada-quant/GLM-5.3-Flash-W4A16-MTP) (quantized from [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash))
+  - **Speculative drafter (2.18 GiB, optional, strongly recommended):** [`incoai/GLM-5.3-Flash-DFlash2`](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2) (also compatible with [`canada-quant/GLM-5.3-Flash-DFlash2-G`](https://huggingface.co/canada-quant/GLM-5.3-Flash-DFlash2-G))
+
+## Quick Install & Model Download
+
+```bash
+git clone <your-repo-url> glm53f-sm80
+cd glm53f-sm80
+./install.sh
+```
+
+`install.sh` automatically:
+1. Detects your GPU compute capability (`CUDA_ARCH`, default `sm_80`) and installed CUDA Toolkit (`CUDA_HOME` — works with CUDA 12.x & 13.x).
+2. Installs Rust via `rustup` if missing.
+3. Compiles native SASS CUDA kernels (`cuobjdump` verified) and builds `glm53f-sm80` with embedded CUDA `rpath` (no `LD_LIBRARY_PATH` required at runtime).
+4. Installs the binary to `~/.local/bin/glm53f-sm80` (pass `--no-install` to keep it in `./target/release/glm53f-sm80` or `--prefix=/usr/local`).
+5. Prompts interactively to download both HuggingFace model checkpoints (or pass `--download-models --models-dir=/path/to/models` to auto-download, or `--skip-models` to skip).
+
+### Manual Model Download
+
+```bash
+# Install HuggingFace CLI if needed: pip install -U huggingface_hub
+hf download canada-quant/GLM-5.3-Flash-W4A16-MTP --local-dir ./models/GLM-5.3-Flash-W4A16-MTP
+hf download incoai/GLM-5.3-Flash-DFlash2          --local-dir ./models/GLM-5.3-Flash-DFlash2
+```
+
+## Usage
+
+### Start the OpenAI-Compatible Server
+
+Pass your model checkpoint path via `--model-dir` (or `GLM5_MODEL_DIR`):
+
+```bash
+# Auto-size KV cache to 95% VRAM across 4 concurrent slots (e.g., 836K ctx x 4 slots):
+glm53f-sm80 serve \
+  --model-dir /path/to/GLM-5.3-Flash-W4A16-MTP \
+  --dflash2-dir /path/to/GLM-5.3-Flash-DFlash2 \
+  --gpu-memory-utilization 0.95 \
+  --max-seq-len 0 \
+  --max-num-seqs 4 \
+  --port 8000
+
+# Full 1M (1,048,576) context window x 3 concurrent slots (3.15M KV tokens):
+glm53f-sm80 serve \
+  --model-dir /path/to/GLM-5.3-Flash-W4A16-MTP \
+  --dflash2-dir /path/to/GLM-5.3-Flash-DFlash2 \
+  --gpu-memory-utilization 0.95 \
+  --max-seq-len 1048576 \
+  --max-num-seqs 3 \
+  --port 8000
+
+# Run without DFlash2 speculative decoding or without vision encoder:
+glm53f-sm80 serve --model-dir /path/to/GLM-5.3-Flash-W4A16-MTP --no-dflash2 --no-vision
+```
+
+> **Tip (Coding Agents & Multimodal):**
+> - **Coding Agents (Cline, Roo Code, OpenCode, Continue.dev, Aider):** Point any OpenAI-compatible client at `http://<host>:8000/v1`, model `glm-5.3-flash`, any dummy API key, and **`temperature: 0`** (keeps lossless `K=7` DFlash2 active at full speed; set `enable_thinking: true` for deep reasoning). Native tool calling (`tools`, `tool_calls`, `role: "tool"`, SSE streaming) and exact multi-turn KV/KDA/DFlash2 prefix caching are enabled automatically.
+> - **Vision:** `model.visual.*` is loaded automatically on GPU 0 when present in the checkpoint. Send images via standard OpenAI `image_url` blocks (`data:image/png;base64,...`, local paths, or `http(s)://` URLs) to `/v1/chat/completions` (up to 64 MiB request payload).
+> - **DFlash2 auto-discovery:** If `GLM-5.3-Flash-DFlash2` sits next to your target model directory (same parent folder), `glm53f-sm80` automatically discovers it even if `--dflash2-dir` is omitted.
+
+Or use the wrapper script:
+```bash
+MODEL_DIR=/path/to/GLM-5.3-Flash-W4A16-MTP MAX_SEQ_LEN=1048576 MAX_NUM_SEQS=3 ./serve.sh
+```
+
+### Verify Real-Weight Kernel Accuracy Gates (Single GPU)
+
+```bash
+glm53f-sm80 verify-gates --model-dir /path/to/GLM-5.3-Flash-W4A16-MTP --device 0
+```
+
+### CLI Single-Prompt Generation (Text or Multimodal)
+
+```bash
+# Text
+glm53f-sm80 generate \
+  --model-dir /path/to/GLM-5.3-Flash-W4A16-MTP \
+  --chat --prompt "Explain how SM80 tensor cores work." --max-tokens 256
+
+# Multimodal (one or more --image flags)
+glm53f-sm80 generate \
+  --model-dir /path/to/GLM-5.3-Flash-W4A16-MTP \
+  --image /path/to/photo.png \
+  --prompt "Describe this image in detail." --max-tokens 256
+```
+
+## Project Layout
+
+```text
+glm53f-sm80/
+├── install.sh              # One-command dependency check, CUDA/Rust build & installer
+├── serve.sh                # Convenient server launcher script
+├── Cargo.toml              # Rust workspace
+├── cuda/
+│   ├── Makefile            # Auto-detecting nvcc + cuobjdump native cubin build
+│   ├── glm5_kernels.cu     # Native sm_80 CUDA kernels (Marlin MoE, KDA, DSA, FlashMLA, mHC, DFlash2)
+│   └── glm5_kernels.h      # C FFI header
+├── crates/
+│   ├── kernels/            # Rust FFI bindings + auto-CUDA build.rs
+│   ├── engine/             # Model loader, 4-GPU pipeline, CUDA Graphs, DFlash2, CPU oracle & gates
+│   ├── profiler/           # Zero-overhead op profiler & HTML dashboard exporter
+│   └── server/             # CLI + Axum OpenAI-compatible SSE server + rpath build.rs
+├── tools/
+│   ├── compare_engines.py  # Matched SSE prefill/decode/128K/concurrency benchmark suite
+│   ├── gpu_probe.cu        # Hardware HBM & P2P probe
+│   └── profile_ops.cu      # Microbenchmark helper
+└── evidence/               # Verified benchmark JSONs, kernel gate reports & comparison tables
+```

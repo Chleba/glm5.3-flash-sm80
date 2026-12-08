@@ -1,0 +1,6 @@
+[package]
+name = "glm5-kernels"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

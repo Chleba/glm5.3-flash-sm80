@@ -1,0 +1,75 @@
+{
+  "device_id": 0,
+  "kernel_gates": [
+    {
+      "cosine_sim": 0.9999999999999998,
+      "detail": "S=3 collapse_err=0.000e0 combine_err=0.000e0",
+      "gate": "mhc_block",
+      "layer": 0,
+      "max_abs_err": 0.0,
+      "status": "PASS",
+      "tol_cosine_min": 0.9999,
+      "tol_max_abs": 0.02
+    },
+    {
+      "cosine_sim": 0.9999999148712138,
+      "detail": "S=2 BF16 clamped-SwiGLU (limit=10)",
+      "gate": "dense_mlp_block",
+      "layer": 0,
+      "max_abs_err": 0.00048828125,
+      "status": "PASS",
+      "tol_cosine_min": 0.9998,
+      "tol_max_abs": 0.03
+    },
+    {
+      "cosine_sim": 0.999998674507216,
+      "detail": "prefill(S=4) err=3.052e-5 cos=0.999999; decode(S=1) err=1.526e-5 cos=0.999999",
+      "gate": "linear_attention_kda_prefill_and_decode",
+      "layer": 0,
+      "max_abs_err": 0.000030517578125,
+      "status": "PASS",
+      "tol_cosine_min": 0.9995,
+      "tol_max_abs": 0.05
+    },
+    {
+      "cosine_sim": 0.9999921244964531,
+      "detail": "prefill(S=6) err=7.812e-3 cos=0.999993; decode(S=1) err=7.812e-3 cos=0.999992",
+      "gate": "deepseek_sparse_attention_absorbed_mla_vs_eager",
+      "layer": 3,
+      "max_abs_err": 0.0078125,
+      "status": "PASS",
+      "tol_cosine_min": 0.9995,
+      "tol_max_abs": 0.05
+    },
+    {
+      "cosine_sim": 0.9999974114214615,
+      "detail": "decode(S=1, top8=[223, 266, 26, 81, 92, 156, 166, 145]) err=2.441e-4 cos=0.999998; prefill(S=3) err=2.441e-4 cos=0.999997",
+      "gate": "moe_router_w4a16_top8_and_shared",
+      "layer": 3,
+      "max_abs_err": 0.000244140625,
+      "status": "PASS",
+      "tol_cosine_min": 0.9995,
+      "tol_max_abs": 0.06
+    }
+  ],
+  "model_dir": "/home/chleba/models/GLM-5.3-Flash-W4A16-MTP",
+  "overall_status": "PASS",
+  "schema_version": "0.1",
+  "synthetic_profiler_fixture": {
+    "cold": {
+      "h2d_completed_bytes": 4096,
+      "hbm_ready_bytes": 8192,
+      "logical_assignments": 4,
+      "unique_expert_requests": 3,
+      "unique_requested_bytes": 12288
+    },
+    "gate": "stage5_synthetic_profiler_fixture",
+    "physical_link_counters_status": "UNAVAILABLE (not probed; software-submitted transfer bytes only)",
+    "status": "PASS",
+    "triage_matches_ranked_view": true,
+    "warm": {
+      "h2d_completed_bytes": 0,
+      "hbm_ready_bytes": 12288
+    }
+  }
+}

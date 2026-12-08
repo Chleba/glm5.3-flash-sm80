@@ -1,0 +1,4 @@
+UNKNOWN  absent required file(s): metadata/config.json, metadata/model.safetensors.index.json
+UNKNOWN  structure check not executed. Do NOT treat this as a prompt to download;
+         a metadata-only fetch (never weights) needs separate operator authorization.
+EXIT_CODE=2
