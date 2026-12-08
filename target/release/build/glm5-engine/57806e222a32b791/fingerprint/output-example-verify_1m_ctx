@@ -1,1 +1,0 @@
-{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["glm5_profiler","memmap2","rand","rayon","serde","serde_json","tokenizers"]}
