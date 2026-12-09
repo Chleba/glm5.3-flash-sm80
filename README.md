@@ -3,9 +3,9 @@
 A zero-Python, native **Rust + CUDA (`sm_80`)** multimodal inference engine built from scratch for **GLM-5.3-Flash (W4A16 INT4 MoE + Hybrid KDA/DSA + mHC + Native Vision ViT)** with native **DFlash2** block-diffusion speculative decoding on multi-GPU Ampere rigs (tested on **4× NVIDIA CMP 170HX 64 GiB**, PCIe Gen2 ×4, P2P disabled).
 
 <p align="center">
-  <a href="docs/dashboard.png"><img src="docs/dashboard.png" alt="glm53f-sm80 Live Neural Engine Dashboard" width="900"></a>
+  <a href="docs/dashboard.gif"><img src="docs/dashboard.gif" alt="glm53f-sm80 Live Neural Engine Dashboard — live recording" width="640"></a>
   <br>
-  <em>Live Neural Engine Dashboard (<code>/dashboard</code>) — 4-GPU pipeline, MoE routed-expert matrix &amp; real-time telemetry</em>
+  <em>Live Neural Engine Dashboard (<code>/dashboard</code>) — 4-GPU pipeline, MoE routed-expert matrix &amp; real-time telemetry (14 s live recording)</em>
 </p>
 
 ## Highlights
