@@ -1,0 +1,716 @@
+{
+  "benchmark": "Official LiveCodeBench v6 (test6.jsonl, 2025)",
+  "num_tasks": 30,
+  "models": {
+    "glm-5.3-flash@low": {
+      "passed": 16,
+      "total": 30,
+      "pass_rate_pct": 53.3,
+      "by_difficulty": {
+        "easy": {
+          "passed": 10,
+          "total": 10,
+          "pct": 100.0
+        },
+        "medium": {
+          "passed": 4,
+          "total": 10,
+          "pct": 40.0
+        },
+        "hard": {
+          "passed": 2,
+          "total": 10,
+          "pct": 20.0
+        }
+      },
+      "wall_s": 197.7,
+      "tasks": {
+        "abc388_a": {
+          "title": "?UPC",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 1.21,
+          "comp_tokens": 19,
+          "error": ""
+        },
+        "abc387_a": {
+          "title": "Happy New Year 2025",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 1.23,
+          "comp_tokens": 26,
+          "error": ""
+        },
+        "abc387_b": {
+          "title": "9x9 Sum",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 1.31,
+          "comp_tokens": 42,
+          "error": ""
+        },
+        "abc388_b": {
+          "title": "Heavy Snake",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 1.66,
+          "comp_tokens": 104,
+          "error": ""
+        },
+        "abc389_a": {
+          "title": "9x9",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 1.13,
+          "comp_tokens": 21,
+          "error": ""
+        },
+        "abc389_b": {
+          "title": "tcaF",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 1.32,
+          "comp_tokens": 46,
+          "error": ""
+        },
+        "abc390_a": {
+          "title": "12435",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 1.46,
+          "comp_tokens": 74,
+          "error": ""
+        },
+        "abc390_b": {
+          "title": "Geometric Sequence",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 1.14,
+          "comp_tokens": 87,
+          "error": ""
+        },
+        "abc391_a": {
+          "title": "Lucky Direction",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 1.66,
+          "comp_tokens": 48,
+          "error": ""
+        },
+        "abc391_b": {
+          "title": "Seek Grid",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 2.04,
+          "comp_tokens": 113,
+          "error": ""
+        },
+        "abc388_d": {
+          "title": "Coming of Age Celebration",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 6.16,
+          "comp_tokens": 407,
+          "error": "WA case 0: got='5 1 11 5' exp='2 0 10 5'"
+        },
+        "abc389_d": {
+          "title": "Squares in Circle",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 6.94,
+          "comp_tokens": 509,
+          "error": "WA case 0: got='10' exp='5'"
+        },
+        "abc387_c": {
+          "title": "Snake Numbers",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 11.55,
+          "comp_tokens": 733,
+          "error": ""
+        },
+        "abc390_c": {
+          "title": "Paint to make a rectangle",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 2.84,
+          "comp_tokens": 245,
+          "error": ""
+        },
+        "abc392_d": {
+          "title": "Doubles",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 2.05,
+          "comp_tokens": 191,
+          "error": "WA case 0: got='0.666666666666667' exp='0.333333333333333'"
+        },
+        "abc390_d": {
+          "title": "Stone XOR",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 3.6,
+          "comp_tokens": 214,
+          "error": "TLE on case 3"
+        },
+        "abc388_c": {
+          "title": "Various Kagamimochi",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 14.0,
+          "comp_tokens": 915,
+          "error": ""
+        },
+        "abc392_c": {
+          "title": "Bib",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 2.81,
+          "comp_tokens": 175,
+          "error": "WA case 0: got='1 4 2 3' exp='3 4 1 2'"
+        },
+        "abc394_c": {
+          "title": "Debug",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 29.61,
+          "comp_tokens": 1739,
+          "error": "RE case 0: File \"/tmp/tmp0yejn_kf.py\", line 27\n    </answer>\n    ^\nSyntaxError: invalid syntax"
+        },
+        "abc387_f": {
+          "title": "Count Arrays",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 35.96,
+          "comp_tokens": 2317,
+          "error": "RE case 0:     solve()\n  File \"/tmp/tmpjo_rq98n.py\", line 79, in solve\n    res = [0] * (len(a) + len(b) - 1)\n                          ^^^^^^\nTypeError: object of type 'NoneType' has no len()"
+        },
+        "abc388_e": {
+          "title": "Simultaneous Kagamimochi",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 1.9,
+          "comp_tokens": 122,
+          "error": ""
+        },
+        "abc391_d": {
+          "title": "Gravity",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 62.22,
+          "comp_tokens": 4239,
+          "error": ""
+        },
+        "abc388_g": {
+          "title": "Simultaneous Kagamimochi 2",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 83.68,
+          "comp_tokens": 8192,
+          "error": "WA case 0: got='2\\n3\\n0\\n0\\n5' exp='2\\n3\\n1\\n0\\n5'"
+        },
+        "abc389_e": {
+          "title": "Square Price",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 27.8,
+          "comp_tokens": 1789,
+          "error": "WA case 3: got='1000000000' exp='999999999'"
+        },
+        "abc390_e": {
+          "title": "Vitamin Balance",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 36.51,
+          "comp_tokens": 2462,
+          "error": "WA case 1: got='1' exp='0'"
+        },
+        "abc390_g": {
+          "title": "Permutation Concatenation",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 5.35,
+          "comp_tokens": 375,
+          "error": "WA case 1: got='678025629' exp='727611652'"
+        },
+        "abc389_g": {
+          "title": "Odd Even Graph",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 125.04,
+          "comp_tokens": 8192,
+          "error": "RE case 0: File \"/tmp/tmpvrqhsbvb.py\", line 1\n    ```python\n    ^\nSyntaxError: invalid syntax"
+        },
+        "abc388_f": {
+          "title": "Dangerous Sugoroku",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 140.74,
+          "comp_tokens": 8192,
+          "error": "WA case 1: got='Yes' exp='No'"
+        },
+        "abc389_f": {
+          "title": "Rated Range",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 116.2,
+          "comp_tokens": 8192,
+          "error": "RE case 0: ries.\n                                                                                                               ^\nSyntaxError: unterminated string literal (detected at line 1)"
+        },
+        "abc390_f": {
+          "title": "Double Sum 3",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 22.13,
+          "comp_tokens": 1958,
+          "error": ""
+        }
+      }
+    },
+    "glm-5.3-flash-pro@high": {
+      "passed": 19,
+      "total": 30,
+      "pass_rate_pct": 63.3,
+      "by_difficulty": {
+        "easy": {
+          "passed": 10,
+          "total": 10,
+          "pct": 100.0
+        },
+        "medium": {
+          "passed": 7,
+          "total": 10,
+          "pct": 70.0
+        },
+        "hard": {
+          "passed": 2,
+          "total": 10,
+          "pct": 20.0
+        }
+      },
+      "wall_s": 1322.2,
+      "tasks": {
+        "abc387_a": {
+          "title": "Happy New Year 2025",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 1.47,
+          "comp_tokens": 76,
+          "error": ""
+        },
+        "abc387_b": {
+          "title": "9x9 Sum",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 2.75,
+          "comp_tokens": 146,
+          "error": ""
+        },
+        "abc388_a": {
+          "title": "?UPC",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 1.88,
+          "comp_tokens": 143,
+          "error": ""
+        },
+        "abc389_b": {
+          "title": "tcaF",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 2.05,
+          "comp_tokens": 108,
+          "error": ""
+        },
+        "abc388_b": {
+          "title": "Heavy Snake",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 6.71,
+          "comp_tokens": 446,
+          "error": ""
+        },
+        "abc389_a": {
+          "title": "9x9",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 2.9,
+          "comp_tokens": 170,
+          "error": ""
+        },
+        "abc390_a": {
+          "title": "12435",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 3.38,
+          "comp_tokens": 178,
+          "error": ""
+        },
+        "abc391_a": {
+          "title": "Lucky Direction",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 3.95,
+          "comp_tokens": 286,
+          "error": ""
+        },
+        "abc390_b": {
+          "title": "Geometric Sequence",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 5.67,
+          "comp_tokens": 421,
+          "error": ""
+        },
+        "abc391_b": {
+          "title": "Seek Grid",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 6.55,
+          "comp_tokens": 442,
+          "error": ""
+        },
+        "abc387_c": {
+          "title": "Snake Numbers",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 83.39,
+          "comp_tokens": 7276,
+          "error": ""
+        },
+        "abc388_d": {
+          "title": "Coming of Age Celebration",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 84.82,
+          "comp_tokens": 6863,
+          "error": ""
+        },
+        "abc388_c": {
+          "title": "Various Kagamimochi",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 28.06,
+          "comp_tokens": 2214,
+          "error": ""
+        },
+        "abc389_d": {
+          "title": "Squares in Circle",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 31.68,
+          "comp_tokens": 2819,
+          "error": ""
+        },
+        "abc390_c": {
+          "title": "Paint to make a rectangle",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 19.12,
+          "comp_tokens": 1226,
+          "error": ""
+        },
+        "abc390_d": {
+          "title": "Stone XOR",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 108.9,
+          "comp_tokens": 8754,
+          "error": "TLE on case 3"
+        },
+        "abc392_d": {
+          "title": "Doubles",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 15.82,
+          "comp_tokens": 1249,
+          "error": "WA case 2: got='0.076923076923077' exp='0.076923076923'"
+        },
+        "abc392_c": {
+          "title": "Bib",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 12.4,
+          "comp_tokens": 999,
+          "error": ""
+        },
+        "abc391_d": {
+          "title": "Gravity",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 122.52,
+          "comp_tokens": 8826,
+          "error": "WA case 0: got='No\\nYes\\nNo\\nNo\\nNo\\nNo' exp='Yes\\nYes\\nNo\\nYes\\nNo\\nYes'"
+        },
+        "abc394_c": {
+          "title": "Debug",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 258.15,
+          "comp_tokens": 13785,
+          "error": ""
+        },
+        "abc387_f": {
+          "title": "Count Arrays",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 256.32,
+          "comp_tokens": 18533,
+          "error": "WA case 0: got='36' exp='6'"
+        },
+        "abc388_g": {
+          "title": "Simultaneous Kagamimochi 2",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 109.13,
+          "comp_tokens": 12658,
+          "error": "WA case 0: got='1\\n2\\n1\\n0\\n4' exp='2\\n3\\n1\\n0\\n5'"
+        },
+        "abc388_f": {
+          "title": "Dangerous Sugoroku",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 118.02,
+          "comp_tokens": 9752,
+          "error": "WA case 0: got='No' exp='Yes'"
+        },
+        "abc388_e": {
+          "title": "Simultaneous Kagamimochi",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 64.17,
+          "comp_tokens": 2823,
+          "error": ""
+        },
+        "abc389_f": {
+          "title": "Rated Range",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 265.72,
+          "comp_tokens": 14701,
+          "error": "WA case 0: got='5\\n2\\n8' exp='6\\n6\\n8'"
+        },
+        "abc389_g": {
+          "title": "Odd Even Graph",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 326.03,
+          "comp_tokens": 24576,
+          "error": "RE case 0: Traceback (most recent call last):\n  File \"/tmp/tmpknup0epo.py\", line 2, in <module>\n    import numpy as np\nModuleNotFoundError: No module named 'numpy'"
+        },
+        "abc390_e": {
+          "title": "Vitamin Balance",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 81.75,
+          "comp_tokens": 7454,
+          "error": "RE case 0: Traceback (most recent call last):\n  File \"/tmp/tmpwsxcyad7.py\", line 2, in <module>\n    import numpy as np\nModuleNotFoundError: No module named 'numpy'"
+        },
+        "abc389_e": {
+          "title": "Square Price",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 113.44,
+          "comp_tokens": 11303,
+          "error": "WA case 2: got='94457902' exp='909064'"
+        },
+        "abc390_f": {
+          "title": "Double Sum 3",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 91.3,
+          "comp_tokens": 7167,
+          "error": ""
+        },
+        "abc390_g": {
+          "title": "Permutation Concatenation",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 252.69,
+          "comp_tokens": 18714,
+          "error": "WA case 0: got='159722852' exp='1332'"
+        }
+      }
+    }
+  }
+}

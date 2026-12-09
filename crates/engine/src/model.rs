@@ -650,6 +650,18 @@ impl KdaLayerState {
         }
         Ok(())
     }
+
+    /// Async GPU-local D2D clone of live KDA state directly into another slot (for zero-prefill parallel branching).
+    pub fn copy_to(&self, dst: &mut KdaLayerState) -> Result<(), String> {
+        dst.pending_accept = 0;
+        unsafe {
+            check(glm5_kernels::glm5_memcpy_d2d_async(dst.conv_q.as_mut_ptr(), self.conv_q.as_ptr(), self.conv_q.bytes), "kda_clone_cq")?;
+            check(glm5_kernels::glm5_memcpy_d2d_async(dst.conv_k.as_mut_ptr(), self.conv_k.as_ptr(), self.conv_k.bytes), "kda_clone_ck")?;
+            check(glm5_kernels::glm5_memcpy_d2d_async(dst.conv_v.as_mut_ptr(), self.conv_v.as_ptr(), self.conv_v.bytes), "kda_clone_cv")?;
+            check(glm5_kernels::glm5_memcpy_d2d_async(dst.recurrent.as_mut_ptr(), self.recurrent.as_ptr(), self.recurrent.bytes), "kda_clone_rec")?;
+        }
+        Ok(())
+    }
 }
 
 /// Compact GPU-resident KDA state snapshot (~4.19 MiB/layer) for exact multi-turn prefix caching.
@@ -696,6 +708,27 @@ impl DsaLayerState {
     pub fn reset(&self) -> Result<(), String> {
         // No-op: DSA caches are written sequentially at [0..past_len+s) and attention/indexer strictly masks to < past_len+s.
         // Avoids gigabyte-scale cudaMemset at 1M context!
+        Ok(())
+    }
+
+    /// Async GPU-local D2D copy of `[0..seq_len)` KV/indexer/pool caches into another slot (zero-prefill parallel branching).
+    pub fn copy_prefix_to(&self, dst: &DsaLayerState, seq_len: usize, tc: &TextConfig) -> Result<(), String> {
+        if seq_len == 0 {
+            return Ok(());
+        }
+        let n = seq_len.min(self.max_seq).min(dst.max_seq);
+        let kv_b = n * tc.kv_lora_rank * 2;
+        let ik_b = n * tc.index_head_dim * 2;
+        let n_pools = n / tc.index_kpool.max(1);
+        let pool_b = n_pools * tc.index_head_dim * 2;
+        unsafe {
+            check(glm5_kernels::glm5_memcpy_d2d_async(dst.kv_cache.as_mut_ptr(), self.kv_cache.as_ptr(), kv_b), "dsa_clone_kv")?;
+            check(glm5_kernels::glm5_memcpy_d2d_async(dst.idx_k_cache.as_mut_ptr(), self.idx_k_cache.as_ptr(), ik_b), "dsa_clone_ik")?;
+            check(glm5_kernels::glm5_memcpy_d2d_async(dst.idx_gate_cache.as_mut_ptr(), self.idx_gate_cache.as_ptr(), ik_b), "dsa_clone_ig")?;
+            if pool_b > 0 {
+                check(glm5_kernels::glm5_memcpy_d2d_async(dst.pool_keys_cache.as_mut_ptr(), self.pool_keys_cache.as_ptr(), pool_b), "dsa_clone_pool")?;
+            }
+        }
         Ok(())
     }
 }
@@ -2152,35 +2185,168 @@ impl Glm5Engine {
     }
 }
 
-pub fn sample_token(logits: &[f32], temperature: f32, top_p: f32) -> i32 {
-    if temperature <= 1e-5 {
+#[derive(Debug, Clone, Copy)]
+pub struct SamplingParams {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub top_k: usize,
+    pub repetition_penalty: f32,
+    pub seed: Option<u64>,
+    /// Optional token cap for `<think>` phase: if `</think>` (154842) is not emitted within
+    /// `think_budget` tokens (or a thinking spiral is detected), smoothly inject `</think>`
+    /// into KV/KDA/DFlash2 state and continue generating the final answer!
+    pub think_budget: Option<usize>,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 0.95,
+            min_p: 0.05,
+            top_k: 0,
+            repetition_penalty: 1.0,
+            seed: None,
+            think_budget: None,
+        }
+    }
+}
+
+impl SamplingParams {
+    pub fn is_greedy(&self) -> bool {
+        self.temperature <= 1e-5
+    }
+}
+
+#[inline]
+fn splitmix64_next_f32(state: &mut u64) -> f32 {
+    *state = state.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^= z >> 31;
+    // Map top 24 bits to [0, 1)
+    ((z >> 40) as f32) * (1.0 / 16777216.0)
+}
+
+/// High-speed, high-quality token sampler with `min_p` pre-filtering (avoids sorting 154K logits!),
+/// `top_k`, `top_p`, `repetition_penalty`, and optional deterministic `seed`.
+pub fn sample_token_with_params(
+    logits: &[f32],
+    recent_tokens: &[i32],
+    params: &SamplingParams,
+    rng_state: &mut u64,
+) -> i32 {
+    if logits.is_empty() {
+        return 0;
+    }
+    let use_rep = (params.repetition_penalty - 1.0).abs() > 1e-4 && !recent_tokens.is_empty();
+    let rep_window_start = recent_tokens.len().saturating_sub(64);
+    let rep_slice = &recent_tokens[rep_window_start..];
+    let adj_logit = |i: usize, mut v: f32| -> f32 {
+        if use_rep {
+            let id = i as i32;
+            if rep_slice.contains(&id) {
+                if v > 0.0 {
+                    v /= params.repetition_penalty;
+                } else {
+                    v *= params.repetition_penalty;
+                }
+            }
+        }
+        v
+    };
+
+    if params.is_greedy() {
         let mut best_i = 0usize;
         let mut best_v = f32::NEG_INFINITY;
-        for (i, &v) in logits.iter().enumerate() {
-            if v > best_v { best_v = v; best_i = i; }
+        for (i, &raw) in logits.iter().enumerate() {
+            let v = adj_logit(i, raw);
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
         }
         return best_i as i32;
     }
-    let inv_t = 1.0 / temperature;
-    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut probs: Vec<(usize, f32)> = logits.iter().enumerate().map(|(i, &v)| (i, ((v - max_l) * inv_t).exp())).collect();
-    let sum: f32 = probs.iter().map(|x| x.1).sum();
-    for x in &mut probs { x.1 /= sum; }
-    probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-    let mut cum = 0.0f32;
-    let mut cutoff = probs.len();
-    for (idx, &(_, p)) in probs.iter().enumerate() {
-        cum += p;
-        if cum >= top_p { cutoff = idx + 1; break; }
+
+    let temp = params.temperature.max(1e-5);
+    let inv_t = 1.0 / temp;
+    let mut max_l = f32::NEG_INFINITY;
+    for (i, &raw) in logits.iter().enumerate() {
+        let v = adj_logit(i, raw);
+        if v > max_l {
+            max_l = v;
+        }
     }
-    let slice = &probs[..cutoff];
+
+    // Logit-space min_p cutoff: exp((v - max_l)/T) >= min_p  <=>  v >= max_l + T * ln(min_p).
+    // Even with min_p = 0, skip tokens with exp(...) < 1e-6 (-13.8 * T) -> eliminates 99.9% of vocab!
+    let eff_min_p = params.min_p.clamp(0.0, 0.99);
+    let min_l = if eff_min_p > 0.0 {
+        max_l + temp * eff_min_p.ln()
+    } else {
+        max_l - 14.0 * temp
+    };
+
+    let mut cands: Vec<(usize, f32)> = Vec::with_capacity(128);
+    for (i, &raw) in logits.iter().enumerate() {
+        let v = adj_logit(i, raw);
+        if v >= min_l {
+            cands.push((i, ((v - max_l) * inv_t).exp()));
+        }
+    }
+    if cands.is_empty() {
+        return sample_token(logits, 0.0, 1.0);
+    }
+    cands.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    if params.top_k > 0 && cands.len() > params.top_k {
+        cands.truncate(params.top_k);
+    }
+
+    let sum_all: f32 = cands.iter().map(|x| x.1).sum();
+    let inv_sum = 1.0 / sum_all.max(1e-20);
+    let top_p = params.top_p.clamp(0.01, 1.0);
+    let mut cum = 0.0f32;
+    let mut cutoff = cands.len();
+    for (idx, x) in cands.iter_mut().enumerate() {
+        x.1 *= inv_sum;
+        cum += x.1;
+        if cum >= top_p {
+            cutoff = idx + 1;
+            break;
+        }
+    }
+    let slice = &cands[..cutoff.max(1)];
     let norm: f32 = slice.iter().map(|x| x.1).sum();
-    let mut rng = rand::thread_rng();
-    let r: f32 = rng.gen::<f32>() * norm;
+    let u = if params.seed.is_some() {
+        splitmix64_next_f32(rng_state)
+    } else {
+        let mut rng = rand::thread_rng();
+        rng.gen::<f32>()
+    };
+    let r = u * norm;
     let mut acc = 0.0f32;
     for &(tok, p) in slice {
         acc += p;
-        if acc >= r { return tok as i32; }
+        if acc >= r {
+            return tok as i32;
+        }
     }
     slice.last().map(|x| x.0 as i32).unwrap_or(0)
+}
+
+pub fn sample_token(logits: &[f32], temperature: f32, top_p: f32) -> i32 {
+    let mut dummy_rng = 0x517cc1b727220a95u64;
+    let params = SamplingParams {
+        temperature,
+        top_p,
+        min_p: if temperature > 1e-5 { 0.05 } else { 0.0 },
+        top_k: 0,
+        repetition_penalty: 1.0,
+        seed: None,
+        think_budget: None,
+    };
+    sample_token_with_params(logits, &[], &params, &mut dummy_rng)
 }

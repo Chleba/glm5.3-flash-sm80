@@ -254,8 +254,17 @@ pub fn format_chat_prompt_full(
                 out.push_str("<|assistant|>");
                 let mut visible_body = text.as_str();
                 if let Some(rc) = &m.reasoning_content {
+                    // Strip any legacy synthetic status banners if present in prior chat history
+                    let cleaned: String = rc
+                        .lines()
+                        .filter(|l| {
+                            let t = l.trim_start();
+                            !t.starts_with("[Deep Synthesis]") && !t.starts_with("[Self-Verify]")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     out.push_str("<think>");
-                    out.push_str(rc);
+                    out.push_str(cleaned.trim_start_matches('\n'));
                     out.push_str("</think>");
                 } else if let Some(end_pos) = text.find("</think>") {
                     let think_part = &text[..end_pos];

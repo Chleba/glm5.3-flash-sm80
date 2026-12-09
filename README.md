@@ -2,16 +2,18 @@
 
 A zero-Python, native **Rust + CUDA (`sm_80`)** multimodal inference engine built from scratch for **GLM-5.3-Flash (W4A16 INT4 MoE + Hybrid KDA/DSA + mHC + Native Vision ViT)** with native **DFlash2** block-diffusion speculative decoding on multi-GPU Ampere rigs (tested on **4× NVIDIA CMP 170HX 64 GiB**, PCIe Gen2 ×4, P2P disabled).
 
-<p align="center">
-  <a href="docs/dashboard.gif"><img src="docs/dashboard.gif" alt="glm53f-sm80 Live Neural Engine Dashboard — live recording" width="640"></a>
-  <br>
-  <em>Live Neural Engine Dashboard (<code>/dashboard</code>) — 4-GPU pipeline, MoE routed-expert matrix &amp; real-time telemetry (14 s live recording)</em>
-</p>
-
 ## Highlights
 
 - **Zero Python runtime:** Single compiled Rust + native `sm_80` SASS binary (`glm53f-sm80`) serving an OpenAI-compatible multimodal + tool-calling HTTP/SSE API (`/v1/models`, `/v1/chat/completions` with text, `image_url`, `tools`/`tool_choice`/`tool_calls`/`role: "tool"`, `/v1/completions`) plus a real-time animated web dashboard at `/dashboard` (`/api/telemetry`).
-- **Native OpenAI Tool Calling & Exact Multi-Turn Prefix Caching (Coding-Agent Ready):**
+- **4-Tier Test-Time Intelligence Engine (Coding-Agent & Verifier Ready, Selectable via OpenAI `model` Name):**
+  - **`glm-5.3-flash`:** Fast single-pass DFlash2 `K=7` (`90–118 tok/s`) with **Adaptive Thinking-Budget Controller** (scales up to 12K–20K thinking tokens on `high`/`max` while reserving code output room + always-on spiral-loop detector).
+  - **`glm-5.3-flash-think`:** **2-Pass Self-Verify & Refine** — solves at high reasoning effort, then reuses the `Live` KV cache (~100 ms) to critically audit edge cases & refine the solution.
+  - **`glm-5.3-flash-pro`** (aliases: `-deep`, `-ultra`, `-neon`): **2-Path Parallel Differential Synthesis + Live-KV Cross-Examining Judge** — prefills once, broadcasts exact DSA KV + KDA state to a sibling slot in `< 0.5 ms` GPU-local D2D (`CloneSlot`), runs two diverse reasoning trajectories in parallel across all 4 GPUs (with fast-path consensus skip + zero-contamination agent anti-loop selection), and cross-examines divergent solutions on the `Live` KV cache.
+  - **`glm-5.3-flash-verify`** (and structured **`POST /v1/code/verify`**): **Execution-in-the-Loop Verifier & Self-Debug Engine** — runs 2 parallel candidates, extracts Python/Rust code, executes them inside a resource-limited sandbox (`timeout` + `prlimit` memory/CPU/fsize caps + RAII temp dir) against explicit tests or auto-extracted Sample I/O cases, and feeds exact compiler errors / failing test diffs / TLEs into Live-KV prefix-cached self-debug repair rounds (up to `max_rounds`).
+  - See [docs/INTELLIGENCE_ROADMAP.md](docs/INTELLIGENCE_ROADMAP.md) for the QLoRA + RLVR (GRPO), Mixed W8A16 precision, and Continual DFlash2 fine-tuning roadmap.
+  - Verified on our 12-problem executable systems-coding benchmark ([tools/bench_coding_iq.py](tools/bench_coding_iq.py), hidden unit tests executed per task): baseline unguarded `reasoning_effort=max` **`0/12` (0%)** → `glm-5.3-flash@low` **`6/12` (50.0%)** → **`glm-5.3-flash-pro` `8/12` (66.7%)** (solving SQL 3-valued NULL parser, 1,000-op randomized interval fuzzer, POSIX cron leap-century skip, RFC 6902 JSON Patch, exact rational calc, SemVer 2.0, buddy allocator bug hunt, and LRU+TTL cache).
+  - Full sampler & OpenAI parameter support: fast logit-space `min_p` (default `0.05` when `temp > 0`), `top_k`, `top_p`, `repetition_penalty`, deterministic `seed`, `stop` sequences, `n > 1` parallel choices, `S=1` sampling CUDA Graphs, and `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`).
+- **Native OpenAI Tool Calling & Exact Multi-Turn Prefix Caching:**
   - Full GLM-5.3 `chat_template.jinja` parity (`# Tools`, `tool_choice`, `<tool_call>`/`<arg_key>`/`<arg_value>` XML schema-aware parser, consecutive `role: "tool"` grouping & `tool_call_id` reordering, zero-leak incremental SSE `delta.tool_calls` streaming with `finish_reason: "tool_calls"`).
   - Exact hybrid **DSA KV + KDA recurrent + DFlash2 ring-buffer** prefix caching across 3 levels per slot (`Live`, `Ckpt[0]` prompt-end snapshot so even thinking-stripped agent turns get ~99% hits, and `Ckpt[1]` system+tools preamble snapshot for instant hits on brand-new chats; reports `usage.prompt_tokens_details.cached_tokens`).
   - Verified on a 26K-token coding-agent loop: **`6,870 ms → 309 ms` TTFT (`22.2×` speedup)** on thinking-stripped tool follow-ups (`ckpt[0]` hit) and **`142.6 ms` TTFT (`48.2×` speedup)** on full-history follow-ups (`Live` hit).
@@ -57,7 +59,7 @@ Measured with the identical OpenAI SSE suite ([tools/compare_engines.py](tools/c
 ## Quick Install & Model Download
 
 ```bash
-git clone https://github.com/Chleba/glm5.3-flash-sm80 glm53f-sm80
+git clone <your-repo-url> glm53f-sm80
 cd glm53f-sm80
 ./install.sh
 ```
@@ -106,8 +108,13 @@ glm53f-sm80 serve \
 glm53f-sm80 serve --model-dir /path/to/GLM-5.3-Flash-W4A16-MTP --no-dflash2 --no-vision
 ```
 
-> **Tip (Coding Agents & Multimodal):**
-> - **Coding Agents (Cline, Roo Code, OpenCode, Continue.dev, Aider):** Point any OpenAI-compatible client at `http://<host>:8000/v1`, model `glm-5.3-flash`, any dummy API key, and **`temperature: 0`** (keeps lossless `K=7` DFlash2 active at full speed; set `enable_thinking: true` for deep reasoning). Native tool calling (`tools`, `tool_calls`, `role: "tool"`, SSE streaming) and exact multi-turn KV/KDA/DFlash2 prefix caching are enabled automatically.
+> **Tip (Coding Agents, Dashboard & Multimodal):**
+> - **Coding Agents (Cline, Roo Code, OpenCode, Continue.dev, Aider):** Point any OpenAI-compatible client at `http://<host>:8000/v1`, any dummy API key, and choose your intelligence tier by model name:
+>   - `glm-5.3-flash` — fastest everyday edits (`90–118 tok/s`, full `K=7` DFlash2)
+>   - `glm-5.3-flash-think` — 2-pass Self-Verify & Refine for bug-sensitive code
+>   - `glm-5.3-flash-pro` — hardest debugging, architecture & tricky algorithms (parallel synthesis + cross-examining judge + deep thinking budgets)
+>   - `glm-5.3-flash-verify` — execution-in-the-loop verified Python/Rust solver (auto-runs sample tests & compiles, repairs failures via Live-KV self-debug; also available as `POST /v1/code/verify`)
+> - **Live Animated Dashboard:** Open `http://<host>:8000/dashboard` to watch real-time decode/prefill `tok/s`, 4-GPU 45-layer activation waves, live `42×288` MoE expert heatmap, prefix-cache hits, and Deep-Synthesis metrics.
 > - **Vision:** `model.visual.*` is loaded automatically on GPU 0 when present in the checkpoint. Send images via standard OpenAI `image_url` blocks (`data:image/png;base64,...`, local paths, or `http(s)://` URLs) to `/v1/chat/completions` (up to 64 MiB request payload).
 > - **DFlash2 auto-discovery:** If `GLM-5.3-Flash-DFlash2` sits next to your target model directory (same parent folder), `glm53f-sm80` automatically discovers it even if `--dflash2-dir` is omitted.
 

@@ -120,6 +120,10 @@ pub struct TelemetryPayload {
     pub vision_images_encoded: u64,
     pub vision_last_ms: f64,
     pub vision_active_now: bool,
+    pub deep_requests: u64,
+    pub deep_candidates_run: u64,
+    pub deep_consensus_skips: u64,
+    pub deep_refinements: u64,
     pub layers: Vec<LayerMeta>,
     pub stages: Vec<StageLiveSnapshot>,
     pub slots: Vec<SlotLiveSnapshot>,
@@ -430,6 +434,10 @@ impl DashboardHub {
             vision_images_encoded: tel.vision_images_encoded.load(Ordering::Relaxed),
             vision_last_ms: (tel.vision_last_ms_x10.load(Ordering::Relaxed) as f64) / 10.0,
             vision_active_now: vis_active,
+            deep_requests: tel.deep_requests.load(Ordering::Relaxed),
+            deep_candidates_run: tel.deep_candidates_run.load(Ordering::Relaxed),
+            deep_consensus_skips: tel.deep_consensus_skips.load(Ordering::Relaxed),
+            deep_refinements: tel.deep_refinements.load(Ordering::Relaxed),
             layers: tel.layers_meta.clone(),
             stages,
             slots,
@@ -886,9 +894,9 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <div class="kpi-sub" id="kCacheSub">Live 0 · Ckpt0 0 · Ckpt1 0</div>
     </div>
     <div class="card">
-      <div class="kpi-label">Active Slots</div>
+      <div class="kpi-label">Active Slots &amp; Deep Mode</div>
       <div class="kpi-val"><span id="kActive">0</span><span class="kpi-unit" id="kSlotsMax">/ 4</span></div>
-      <div class="kpi-sub">Total requests: <b id="kReqs">0</b></div>
+      <div class="kpi-sub">Reqs: <b id="kReqs">0</b> · Deep: <b id="kDeepReqs">0</b> (<b id="kDeepRef">0</b> syn)</div>
     </div>
     <div class="card">
       <div class="kpi-label">Tokens Processed</div>
@@ -1319,6 +1327,7 @@ function updateUI(d) {
   document.getElementById('featurePills').innerHTML = [
     `<span class="pill on">Tool Calling</span>`,
     `<span class="pill on">Prefix Cache</span>`,
+    `<span class="pill violet">Deep Think / Pro</span>`,
     d.dflash2_enabled ? `<span class="pill violet">DFlash2 K=7</span>` : '',
     d.vision_enabled ? `<span class="pill amber">Vision ViT</span>` : '',
   ].join('');
@@ -1340,6 +1349,8 @@ function updateUI(d) {
   document.getElementById('kActive').textContent = d.active_requests;
   document.getElementById('kSlotsMax').textContent = `/ ${d.num_slots}`;
   document.getElementById('kReqs').textContent = fmtNum(d.total_requests);
+  document.getElementById('kDeepReqs').textContent = fmtNum(d.deep_requests || 0);
+  document.getElementById('kDeepRef').textContent = fmtNum(d.deep_refinements || 0);
   document.getElementById('kGenTot').textContent = fmtNum(d.total_generated_tokens);
   document.getElementById('kCachedTot').textContent = fmtNum(d.total_cached_tokens);
   document.getElementById('kVisImgs').textContent = d.vision_images_encoded;

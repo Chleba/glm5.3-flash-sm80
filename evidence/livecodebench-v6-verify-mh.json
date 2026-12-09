@@ -1,0 +1,251 @@
+{
+  "benchmark": "Official LiveCodeBench v6 (test6.jsonl, 2025)",
+  "num_tasks": 20,
+  "models": {
+    "glm-5.3-flash-verify@high": {
+      "passed": 14,
+      "total": 20,
+      "pass_rate_pct": 70.0,
+      "by_difficulty": {
+        "easy": {
+          "passed": 0,
+          "total": 0,
+          "pct": 0.0
+        },
+        "medium": {
+          "passed": 7,
+          "total": 10,
+          "pct": 70.0
+        },
+        "hard": {
+          "passed": 7,
+          "total": 10,
+          "pct": 70.0
+        }
+      },
+      "wall_s": 2164.8,
+      "tasks": {
+        "abc387_c": {
+          "title": "Snake Numbers",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 83.13,
+          "comp_tokens": 5221,
+          "error": ""
+        },
+        "abc388_c": {
+          "title": "Various Kagamimochi",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 7.61,
+          "comp_tokens": 384,
+          "error": ""
+        },
+        "abc388_d": {
+          "title": "Coming of Age Celebration",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 108.74,
+          "comp_tokens": 9053,
+          "error": "WA case 0: got='5 1 10 5' exp='2 0 10 5'"
+        },
+        "abc389_d": {
+          "title": "Squares in Circle",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 17.68,
+          "comp_tokens": 1777,
+          "error": ""
+        },
+        "abc390_c": {
+          "title": "Paint to make a rectangle",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 10.32,
+          "comp_tokens": 679,
+          "error": "WA case 23: got='Yes' exp='No'"
+        },
+        "abc390_d": {
+          "title": "Stone XOR",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 259.99,
+          "comp_tokens": 21432,
+          "error": "TLE on case 3"
+        },
+        "abc392_d": {
+          "title": "Doubles",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 7.58,
+          "comp_tokens": 653,
+          "error": ""
+        },
+        "abc392_c": {
+          "title": "Bib",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 5.91,
+          "comp_tokens": 430,
+          "error": ""
+        },
+        "abc394_c": {
+          "title": "Debug",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 226.8,
+          "comp_tokens": 9945,
+          "error": ""
+        },
+        "abc391_d": {
+          "title": "Gravity",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 550.6,
+          "comp_tokens": 41615,
+          "error": ""
+        },
+        "abc387_f": {
+          "title": "Count Arrays",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 268.97,
+          "comp_tokens": 22229,
+          "error": ""
+        },
+        "abc388_g": {
+          "title": "Simultaneous Kagamimochi 2",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 262.43,
+          "comp_tokens": 21804,
+          "error": ""
+        },
+        "abc388_e": {
+          "title": "Simultaneous Kagamimochi",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 74.81,
+          "comp_tokens": 6766,
+          "error": ""
+        },
+        "abc388_f": {
+          "title": "Dangerous Sugoroku",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 296.4,
+          "comp_tokens": 22731,
+          "error": "WA case 7: got='No' exp='Yes'"
+        },
+        "abc389_g": {
+          "title": "Odd Even Graph",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 543.0,
+          "comp_tokens": 46501,
+          "error": "WA case 0: got='24 18 6 0' exp='12 9 3 0'"
+        },
+        "abc389_f": {
+          "title": "Rated Range",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 475.39,
+          "comp_tokens": 43694,
+          "error": ""
+        },
+        "abc389_e": {
+          "title": "Square Price",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 266.13,
+          "comp_tokens": 21960,
+          "error": ""
+        },
+        "abc390_e": {
+          "title": "Vitamin Balance",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": false,
+          "elapsed_s": 322.63,
+          "comp_tokens": 21194,
+          "error": "WA case 5: got='3477' exp='3583'"
+        },
+        "abc390_g": {
+          "title": "Permutation Concatenation",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 278.32,
+          "comp_tokens": 22702,
+          "error": ""
+        },
+        "abc390_f": {
+          "title": "Double Sum 3",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "testtype": "stdin",
+          "num_tests": 25,
+          "passed": true,
+          "elapsed_s": 180.36,
+          "comp_tokens": 16336,
+          "error": ""
+        }
+      }
+    }
+  }
+}

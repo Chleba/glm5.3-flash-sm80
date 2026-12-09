@@ -1,4 +1,6 @@
 mod dashboard;
+mod deep_think;
+mod verifier;
 
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -12,6 +14,10 @@ use axum::{
 };
 use clap::{Parser, Subcommand};
 use dashboard::{DashboardHub, DASHBOARD_HTML};
+use deep_think::{compute_think_budget, run_parallel_synthesis, run_self_verify, IntelligenceMode};
+use verifier::{
+    auto_spec_from_messages, run_execution_verify, CodeLang, CodeVerifySpec, IoTestCase,
+};
 use glm5_engine::chat::{
     extract_tool_arg_types, format_chat_prompt, format_chat_prompt_full,
     format_chat_prompt_multimodal, normalize_reasoning_effort, parse_tool_calls, split_reasoning,
@@ -19,7 +25,7 @@ use glm5_engine::chat::{
 };
 use glm5_engine::dflash2::DFlash2Cache;
 use glm5_engine::gates::run_all_kernel_gates;
-use glm5_engine::model::{sample_token, Glm5Engine, SeqCache};
+use glm5_engine::model::{sample_token, Glm5Engine, SamplingParams, SeqCache};
 use glm5_engine::pipeline::PipelineEngine;
 use glm5_profiler::{Phase, Profiler, ProfilerLevel};
 use serde::{Deserialize, Serialize};
@@ -184,6 +190,17 @@ struct ChatCompletionReq {
     #[serde(default)] max_completion_tokens: Option<usize>,
     #[serde(default = "default_temp")] temperature: f32,
     #[serde(default = "default_top_p")] top_p: f32,
+    #[serde(default)] min_p: Option<f32>,
+    #[serde(default)] top_k: Option<usize>,
+    #[serde(default)] repetition_penalty: Option<f32>,
+    #[serde(default)] seed: Option<u64>,
+    #[serde(default)] stop: Option<serde_json::Value>,
+    #[serde(default)] n: Option<usize>,
+    #[serde(default)] deep_mode: Option<String>,
+    #[serde(default)] think_budget: Option<usize>,
+    #[serde(default)] verify_tests: Option<Vec<IoTestCase>>,
+    #[serde(default)] verify_test_code: Option<String>,
+    #[serde(default)] verify_max_rounds: Option<usize>,
     #[serde(default)] stream: bool,
     #[serde(default, rename = "stream_options")] _stream_options: Option<serde_json::Value>,
     #[serde(default)] reasoning_effort: Option<String>,
@@ -192,6 +209,36 @@ struct ChatCompletionReq {
     #[serde(default)] thinking: Option<serde_json::Value>,
     #[serde(default = "default_true")] enable_thinking: bool,
     #[serde(default)] mtp: Option<serde_json::Value>,
+}
+
+fn parse_stop_sequences(stop: &Option<serde_json::Value>) -> Vec<String> {
+    match stop {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => vec![s.clone()],
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn trim_stop_seq(text: &str, stops: &[String]) -> (String, bool) {
+    let mut earliest: Option<usize> = None;
+    for s in stops {
+        if let Some(pos) = text.find(s.as_str()) {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(pos),
+                None => pos,
+            });
+        }
+    }
+    if let Some(pos) = earliest {
+        (text[..pos].to_string(), true)
+    } else {
+        (text.to_string(), false)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,7 +252,7 @@ struct CompletionReq {
     #[serde(default)] mtp: Option<serde_json::Value>,
 }
 
-fn default_max_tokens() -> usize { 256 }
+fn default_max_tokens() -> usize { 16384 }
 fn default_temp() -> f32 { 0.0 }
 fn default_top_p() -> f32 { 0.95 }
 fn default_true() -> bool { true }
@@ -224,13 +271,15 @@ async fn health_handler() -> Json<serde_json::Value> {
 }
 
 async fn models_handler(State(st): State<ServerState>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({
-        "object": "list",
-        "data": [{
-            "id": st.served_model_name,
+    let ts = unix_ts();
+    let make_entry = |id: String, mode: &str, desc: &str| {
+        serde_json::json!({
+            "id": id,
             "object": "model",
-            "created": unix_ts(),
+            "created": ts,
             "owned_by": "glm53f-sm80",
+            "intelligence_mode": mode,
+            "description": desc,
             "max_model_len": st.max_seq_len,
             "max_num_seqs": st.pipeline.num_slots,
             "total_kv_tokens": st.pipeline.total_kv_tokens,
@@ -238,7 +287,32 @@ async fn models_handler(State(st): State<ServerState>) -> Json<serde_json::Value
             "vision_enabled": st.pipeline.vision_cfg.is_some(),
             "tool_calling_enabled": true,
             "prefix_caching_enabled": true
-        }]
+        })
+    };
+    Json(serde_json::json!({
+        "object": "list",
+        "data": [
+            make_entry(
+                st.served_model_name.clone(),
+                "standard",
+                "Fast single-pass GLM-5.3-Flash with lossless DFlash2 K=7"
+            ),
+            make_entry(
+                format!("{}-think", st.served_model_name),
+                "self-verify",
+                "2-pass Self-Verify & Refine (reuses Live KV cache for edge-case auditing)"
+            ),
+            make_entry(
+                format!("{}-pro", st.served_model_name),
+                "parallel-synthesis",
+                "Parallel 2-path Differential Synthesis + Live-KV Cross-Examining Judge (zero-prefill KV clone, high thinking budget)"
+            ),
+            make_entry(
+                format!("{}-verify", st.served_model_name),
+                "execution-verify",
+                "Execution-in-the-Loop Verifier: Parallel 2-path generate -> sandboxed Python/Rust test execution -> Live-KV self-debug repair"
+            )
+        ]
     }))
 }
 
@@ -446,7 +520,7 @@ async fn chat_completions_handler(State(st): State<ServerState>, Json(req): Json
             req_thinking = true;
         }
     }
-    let (_, effective_thinking) = normalize_reasoning_effort(raw_effort.as_deref(), req_thinking);
+    let (norm_effort, effective_thinking) = normalize_reasoning_effort(raw_effort.as_deref(), req_thinking);
 
     let (prompt_str, prepared_images) = match format_chat_prompt_full(
         &req.messages,
@@ -471,81 +545,344 @@ async fn chat_completions_handler(State(st): State<ServerState>, Json(req): Json
         Ok(p) => p,
         Err(_) => return err_response(StatusCode::SERVICE_UNAVAILABLE, "server shutting down"),
     };
-    let model_name = req.model.unwrap_or_else(|| st.served_model_name.clone());
+    let model_name = req.model.clone().unwrap_or_else(|| st.served_model_name.clone());
+    let mode = req
+        .deep_mode
+        .as_deref()
+        .map(|s| IntelligenceMode::from_model_name(Some(s)))
+        .filter(|&m| m != IntelligenceMode::Standard)
+        .unwrap_or_else(|| IntelligenceMode::from_model_name(Some(&model_name)));
+    let stops = parse_stop_sequences(&req.stop);
+    let n_choices = req.n.unwrap_or(1).clamp(1, st.pipeline.num_slots.max(1).min(4));
     let req_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = unix_ts();
     let (temp, top_p, started_think) = (req.temperature, req.top_p, effective_thinking);
-    let want_dflash = temp <= 1e-5;
+    // Adaptive Thinking-Budget Controller:
+    // - Allows deep uninterrupted reasoning (up to 12K-20K tok on High/Max for coding & math)
+    //   while ALWAYS reserving output tokens for code / hefty file-writing tool calls
+    //   and keeping spiral-loop detection armed even when `think_budget: 0`.
+    let auto_think_budget = if effective_thinking {
+        compute_think_budget(
+            max_new,
+            raw_effort.as_deref(),
+            norm_effort,
+            has_tools,
+            req.think_budget,
+        )
+    } else {
+        None
+    };
+    let sampling = SamplingParams {
+        temperature: temp,
+        top_p,
+        min_p: req.min_p.unwrap_or(if temp > 1e-5 { 0.05 } else { 0.0 }),
+        top_k: req.top_k.unwrap_or(0),
+        repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
+        seed: req.seed,
+        think_budget: auto_think_budget,
+    };
+    let want_dflash = sampling.is_greedy() && (sampling.repetition_penalty - 1.0).abs() <= 1e-4;
+
+    let build_choice_json = |index: usize,
+                             raw_text: &str,
+                             finish_reason: &'static str,
+                             started_think_flag: bool,
+                             reason_prefix: &str,
+                             has_tools_flag: bool,
+                             arg_types_ref: &glm5_engine::chat::ToolArgTypes,
+                             stops_ref: &[String]|
+     -> serde_json::Value {
+        let (trimmed_raw, hit_stop) = if !stops_ref.is_empty() {
+            trim_stop_seq(raw_text, stops_ref)
+        } else {
+            (raw_text.to_string(), false)
+        };
+        let base_finish = if hit_stop { "stop" } else { finish_reason };
+        let (mut reasoning, visible) = split_reasoning(&trimmed_raw, started_think_flag);
+        if !reason_prefix.is_empty() {
+            reasoning = Some(match reasoning {
+                Some(r) => format!("{}{}", reason_prefix, r),
+                None => reason_prefix.to_string(),
+            });
+        }
+        let (msg_json, eff_finish) = if has_tools_flag {
+            let (clean_content, tool_calls) = parse_tool_calls(&visible, arg_types_ref);
+            if !tool_calls.is_empty() {
+                let tc_json: Vec<serde_json::Value> =
+                    tool_calls.iter().map(|c| c.to_openai_json()).collect();
+                let content_val = if clean_content.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String(clean_content)
+                };
+                (
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": content_val,
+                        "reasoning_content": reasoning,
+                        "tool_calls": tc_json
+                    }),
+                    "tool_calls",
+                )
+            } else {
+                (
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": visible,
+                        "reasoning_content": reasoning
+                    }),
+                    base_finish,
+                )
+            }
+        } else {
+            (
+                serde_json::json!({
+                    "role": "assistant",
+                    "content": visible,
+                    "reasoning_content": reasoning
+                }),
+                base_finish,
+            )
+        };
+        serde_json::json!({
+            "index": index,
+            "message": msg_json,
+            "finish_reason": eff_finish
+        })
+    };
 
     if !req.stream {
         let st_bg = st.clone();
         let prompt_len = prompt_ids.len();
+        let messages_bg = req.messages;
+        let tools_bg = req.tools;
+        let tool_choice_bg = req.tool_choice;
+        let stops_bg = stops.clone();
+        let arg_types_bg = arg_types.clone();
+        let raw_effort_bg = raw_effort.clone();
+        let think_override_bg = req.think_budget;
+        let verify_tests_bg = req.verify_tests;
+        let verify_test_code_bg = req.verify_test_code;
+        let verify_max_rounds_bg = req.verify_max_rounds;
+
+        if mode != IntelligenceMode::Standard {
+            let res = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                match mode {
+                    IntelligenceMode::SelfVerify => run_self_verify(
+                        &st_bg.pipeline,
+                        &st_bg.tokenizer,
+                        &messages_bg,
+                        tools_bg.as_deref(),
+                        tool_choice_bg.as_ref(),
+                        raw_effort_bg.as_deref(),
+                        think_override_bg,
+                        has_tools,
+                        &arg_types_bg,
+                        max_new,
+                        |_| true,
+                        |_| true,
+                    )
+                    .map(|dr| (dr, None)),
+                    IntelligenceMode::ParallelSynthesis => run_parallel_synthesis(
+                        &st_bg.pipeline,
+                        &st_bg.tokenizer,
+                        &messages_bg,
+                        tools_bg.as_deref(),
+                        tool_choice_bg.as_ref(),
+                        raw_effort_bg.as_deref(),
+                        think_override_bg,
+                        has_tools,
+                        &arg_types_bg,
+                        max_new,
+                        |_| true,
+                        |_| true,
+                    )
+                    .map(|dr| (dr, None)),
+                    IntelligenceMode::ExecutionVerify => {
+                        if has_tools {
+                            run_parallel_synthesis(
+                                &st_bg.pipeline,
+                                &st_bg.tokenizer,
+                                &messages_bg,
+                                tools_bg.as_deref(),
+                                tool_choice_bg.as_ref(),
+                                raw_effort_bg.as_deref(),
+                                think_override_bg,
+                                has_tools,
+                                &arg_types_bg,
+                                max_new,
+                                |_| true,
+                                |_| true,
+                            )
+                            .map(|dr| (dr, None))
+                        } else {
+                            let mut spec = auto_spec_from_messages(&messages_bg);
+                            if let Some(tcs) = verify_tests_bg {
+                                spec.io_cases = tcs;
+                            }
+                            if let Some(tc) = verify_test_code_bg {
+                                spec.test_code = Some(tc);
+                            }
+                            if let Some(mr) = verify_max_rounds_bg {
+                                spec.max_rounds = mr.clamp(1, 5);
+                            }
+                            run_execution_verify(
+                                &st_bg.pipeline,
+                                &st_bg.tokenizer,
+                                &messages_bg,
+                                &spec,
+                                raw_effort_bg.as_deref(),
+                                think_override_bg,
+                                max_new,
+                                |_| true,
+                            )
+                            .map(|vr| {
+                                let vmeta = serde_json::json!({
+                                    "passed": vr.eval.all_passed,
+                                    "passed_tests": vr.eval.passed_tests,
+                                    "total_tests": vr.eval.total_tests,
+                                    "rounds_used": vr.rounds_used,
+                                    "language": vr.eval.lang.label(),
+                                    "summary": vr.eval.summary,
+                                });
+                                (vr.deep, Some(vmeta))
+                            })
+                        }
+                    }
+                    IntelligenceMode::Standard => unreachable!(),
+                }
+            })
+            .await;
+
+            return match res {
+                Ok(Ok((dr, vmeta))) => {
+                    let choice = build_choice_json(
+                        0,
+                        &dr.raw_text,
+                        dr.finish_reason,
+                        dr.started_think,
+                        &dr.meta_reasoning_prefix,
+                        has_tools,
+                        &arg_types,
+                        &stops,
+                    );
+                    let mut body = serde_json::json!({
+                        "id": req_id, "object": "chat.completion", "created": created, "model": model_name,
+                        "intelligence_mode": mode.label(),
+                        "choices": [choice],
+                        "usage": {
+                            "prompt_tokens": prompt_len,
+                            "completion_tokens": dr.completion_tokens,
+                            "total_tokens": prompt_len + dr.completion_tokens,
+                            "prompt_tokens_details": { "cached_tokens": dr.cached_tokens }
+                        }
+                    });
+                    if let Some(vm) = vmeta {
+                        body["verification"] = vm;
+                    }
+                    Json(body).into_response()
+                }
+                Ok(Err(e)) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+                Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            };
+        }
+
+        // Standard mode (supports both n == 1 and parallel n > 1 via <0.5ms KV clone!)
         let res = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut lease = st_bg.pipeline.acquire_slot_for_prompt(&prompt_ids, want_dflash);
-            let out = st_bg.pipeline.generate_slot_multimodal(
-                &mut lease,
-                &prompt_ids,
-                prepared_images,
-                max_new,
-                temp,
-                top_p,
-                |t| st_bg.tokenizer.is_eos(t),
-                |_| true,
-            )?;
-            let raw_text = st_bg.tokenizer.decode(&out.gen_ids)?;
-            Ok::<_, String>((raw_text, out.gen_ids.len(), out.finish_reason, out.cached_tokens))
+            if n_choices <= 1 {
+                let mut lease = st_bg.pipeline.acquire_slot_for_prompt(&prompt_ids, want_dflash);
+                let mut acc_ids: Vec<i32> = Vec::new();
+                let out = st_bg.pipeline.generate_slot_with_params(
+                    &mut lease,
+                    &prompt_ids,
+                    prepared_images,
+                    max_new,
+                    &sampling,
+                    |t| st_bg.tokenizer.is_eos(t),
+                    |toks| {
+                        if !stops_bg.is_empty() {
+                            acc_ids.extend_from_slice(toks);
+                            let txt = st_bg.tokenizer.decode(&acc_ids).unwrap_or_default();
+                            if stops_bg.iter().any(|s| txt.contains(s.as_str())) {
+                                return false;
+                            }
+                        }
+                        true
+                    },
+                )?;
+                let raw_text = st_bg.tokenizer.decode(&out.gen_ids)?;
+                Ok::<_, String>((vec![(raw_text, out.finish_reason)], out.gen_ids.len(), out.cached_tokens))
+            } else {
+                // Parallel n > 1: prefill once, clone KV prefix to extra slots, decode in parallel!
+                let mut primary = st_bg.pipeline.acquire_slot_for_prompt(&prompt_ids, want_dflash);
+                let pre = st_bg.pipeline.prefill_only_multimodal(
+                    &mut primary,
+                    &prompt_ids,
+                    prepared_images,
+                    want_dflash,
+                    true,
+                )?;
+                let mut leases = vec![primary];
+                for _ in 1..n_choices {
+                    if let Some(mut extra) = st_bg.pipeline.try_acquire_extra_slot() {
+                        if st_bg.pipeline.clone_slot_prefix(&leases[0], &mut extra, false).is_ok() {
+                            leases.push(extra);
+                        }
+                    }
+                }
+                let results = std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(leases.len());
+                    for (ci, mut lease) in leases.into_iter().enumerate() {
+                        let pipe = st_bg.pipeline.clone();
+                        let tok = st_bg.tokenizer.clone();
+                        let pids = &prompt_ids;
+                        let pre_r = &pre;
+                        let mut sp = sampling.clone();
+                        if ci > 0 && sp.is_greedy() {
+                            sp.temperature = 0.5 + 0.15 * ((ci - 1) as f32);
+                            sp.min_p = 0.06;
+                        }
+                        sp.seed = Some(sp.seed.unwrap_or(0x517cc1b727220a95u64).wrapping_add((ci as u64 + 1) * 0x9e3779b9));
+                        handles.push(s.spawn(move || {
+                            let out = pipe.decode_from_prefilled(
+                                &mut lease,
+                                pids,
+                                pre_r,
+                                max_new,
+                                &sp,
+                                |t| tok.is_eos(t),
+                                |_| true,
+                            )?;
+                            let raw = tok.decode(&out.gen_ids)?;
+                            Ok::<_, String>((raw, out.finish_reason, out.gen_ids.len()))
+                        }));
+                    }
+                    let mut out_vec = Vec::with_capacity(handles.len());
+                    for h in handles {
+                        out_vec.push(h.join().map_err(|_| "parallel choice panicked".to_string())??);
+                    }
+                    Ok::<_, String>(out_vec)
+                })?;
+                let tot_comp: usize = results.iter().map(|x| x.2).sum();
+                let pairs: Vec<(String, &'static str)> = results.into_iter().map(|(r, f, _)| (r, f)).collect();
+                Ok::<_, String>((pairs, tot_comp, pre.cached_tokens))
+            }
         }).await;
 
         match res {
-            Ok(Ok((raw_text, comp_toks, finish_reason, cached_tokens))) => {
-                let (reasoning, visible) = split_reasoning(&raw_text, started_think);
-                let (msg_json, eff_finish) = if has_tools {
-                    let (clean_content, tool_calls) = parse_tool_calls(&visible, &arg_types);
-                    if !tool_calls.is_empty() {
-                        let tc_json: Vec<serde_json::Value> =
-                            tool_calls.iter().map(|c| c.to_openai_json()).collect();
-                        let content_val = if clean_content.is_empty() {
-                            serde_json::Value::Null
-                        } else {
-                            serde_json::Value::String(clean_content)
-                        };
-                        (
-                            serde_json::json!({
-                                "role": "assistant",
-                                "content": content_val,
-                                "reasoning_content": reasoning,
-                                "tool_calls": tc_json
-                            }),
-                            "tool_calls",
-                        )
-                    } else {
-                        (
-                            serde_json::json!({
-                                "role": "assistant",
-                                "content": visible,
-                                "reasoning_content": reasoning
-                            }),
-                            finish_reason,
-                        )
-                    }
-                } else {
-                    (
-                        serde_json::json!({
-                            "role": "assistant",
-                            "content": visible,
-                            "reasoning_content": reasoning
-                        }),
-                        finish_reason,
-                    )
-                };
+            Ok(Ok((items, comp_toks, cached_tokens))) => {
+                let choices: Vec<serde_json::Value> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (raw_text, fin))| {
+                        build_choice_json(idx, raw_text, fin, started_think, "", has_tools, &arg_types, &stops)
+                    })
+                    .collect();
                 Json(serde_json::json!({
                     "id": req_id, "object": "chat.completion", "created": created, "model": model_name,
-                    "choices": [{
-                        "index": 0,
-                        "message": msg_json,
-                        "finish_reason": eff_finish
-                    }],
+                    "choices": choices,
                     "usage": {
                         "prompt_tokens": prompt_len,
                         "completion_tokens": comp_toks,
@@ -560,12 +897,23 @@ async fn chat_completions_handler(State(st): State<ServerState>, Json(req): Json
     } else {
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
         let st_bg = st.clone();
+        let messages_bg = req.messages;
+        let tools_bg = req.tools;
+        let tool_choice_bg = req.tool_choice;
+        let stops_bg = stops;
+        let raw_effort_bg = raw_effort;
+        let think_override_bg = req.think_budget;
+        let verify_tests_bg = req.verify_tests;
+        let verify_test_code_bg = req.verify_test_code;
+        let verify_max_rounds_bg = req.verify_max_rounds;
+
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut lease = st_bg.pipeline.acquire_slot_for_prompt(&prompt_ids, want_dflash);
             let mut acc_ids: Vec<i32> = Vec::new();
             let mut prev_decoded = String::new();
-            let mut parser = StreamToolParser::new(started_think, has_tools, arg_types);
+            let stream_start_think = if mode != IntelligenceMode::Standard { true } else { started_think };
+            let mut parser = StreamToolParser::new(stream_start_think, has_tools, arg_types.clone());
+            let mut hit_stop_seq = false;
 
             let send_event = |ev: StreamEvent,
                               tx: &mpsc::Sender<Result<Event, Infallible>>,
@@ -587,15 +935,9 @@ async fn chat_completions_handler(State(st): State<ServerState>, Json(req): Json
                 tx.blocking_send(Ok(Event::default().data(chunk.to_string()))).is_ok()
             };
 
-            let res = st_bg.pipeline.generate_slot_multimodal(
-                &mut lease,
-                &prompt_ids,
-                prepared_images,
-                max_new,
-                temp,
-                top_p,
-                |t| st_bg.tokenizer.is_eos(t),
-                |new_toks| {
+            let prompt_len = prompt_ids.len();
+            let (finish, comp_toks, cached_tokens) = if mode != IntelligenceMode::Standard {
+                let mut stream_toks = |new_toks: &[i32]| -> bool {
                     if tx.is_closed() { return false; }
                     acc_ids.extend_from_slice(new_toks);
                     let full = st_bg.tokenizer.decode(&acc_ids).unwrap_or_default();
@@ -613,18 +955,131 @@ async fn chat_completions_handler(State(st): State<ServerState>, Json(req): Json
                         }
                     }
                     true
-                },
-            );
+                };
+                let res = match mode {
+                    IntelligenceMode::SelfVerify => run_self_verify(
+                        &st_bg.pipeline,
+                        &st_bg.tokenizer,
+                        &messages_bg,
+                        tools_bg.as_deref(),
+                        tool_choice_bg.as_ref(),
+                        raw_effort_bg.as_deref(),
+                        think_override_bg,
+                        has_tools,
+                        &arg_types,
+                        max_new,
+                        |status| send_event(StreamEvent::Reasoning(status.to_string()), &tx, &req_id, created, &model_name),
+                        |toks| stream_toks(toks),
+                    ),
+                    IntelligenceMode::ParallelSynthesis => run_parallel_synthesis(
+                        &st_bg.pipeline,
+                        &st_bg.tokenizer,
+                        &messages_bg,
+                        tools_bg.as_deref(),
+                        tool_choice_bg.as_ref(),
+                        raw_effort_bg.as_deref(),
+                        think_override_bg,
+                        has_tools,
+                        &arg_types,
+                        max_new,
+                        |status| send_event(StreamEvent::Reasoning(status.to_string()), &tx, &req_id, created, &model_name),
+                        |toks| stream_toks(toks),
+                    ),
+                    IntelligenceMode::ExecutionVerify => {
+                        if has_tools {
+                            run_parallel_synthesis(
+                                &st_bg.pipeline,
+                                &st_bg.tokenizer,
+                                &messages_bg,
+                                tools_bg.as_deref(),
+                                tool_choice_bg.as_ref(),
+                                raw_effort_bg.as_deref(),
+                                think_override_bg,
+                                has_tools,
+                                &arg_types,
+                                max_new,
+                                |status| send_event(StreamEvent::Reasoning(status.to_string()), &tx, &req_id, created, &model_name),
+                                |toks| stream_toks(toks),
+                            )
+                        } else {
+                            let mut spec = auto_spec_from_messages(&messages_bg);
+                            if let Some(tcs) = verify_tests_bg {
+                                spec.io_cases = tcs;
+                            }
+                            if let Some(tc) = verify_test_code_bg {
+                                spec.test_code = Some(tc);
+                            }
+                            if let Some(mr) = verify_max_rounds_bg {
+                                spec.max_rounds = mr.clamp(1, 5);
+                            }
+                            run_execution_verify(
+                                &st_bg.pipeline,
+                                &st_bg.tokenizer,
+                                &messages_bg,
+                                &spec,
+                                raw_effort_bg.as_deref(),
+                                think_override_bg,
+                                max_new,
+                                |toks| stream_toks(toks),
+                            )
+                            .map(|vr| vr.deep)
+                        }
+                    }
+                    IntelligenceMode::Standard => unreachable!(),
+                };
+                match res {
+                    Ok(dr) => (dr.finish_reason, dr.completion_tokens, dr.cached_tokens),
+                    Err(_) => ("stop", acc_ids.len(), 0),
+                }
+            } else {
+                let mut lease = st_bg.pipeline.acquire_slot_for_prompt(&prompt_ids, want_dflash);
+                let res = st_bg.pipeline.generate_slot_with_params(
+                    &mut lease,
+                    &prompt_ids,
+                    prepared_images,
+                    max_new,
+                    &sampling,
+                    |t| st_bg.tokenizer.is_eos(t),
+                    |new_toks| {
+                        if tx.is_closed() { return false; }
+                        acc_ids.extend_from_slice(new_toks);
+                        let full = st_bg.tokenizer.decode(&acc_ids).unwrap_or_default();
+                        let (eff_full, stopped) = if !stops_bg.is_empty() {
+                            trim_stop_seq(&full, &stops_bg)
+                        } else {
+                            (full, false)
+                        };
+                        let delta = if eff_full.len() >= prev_decoded.len() && eff_full.starts_with(&prev_decoded) {
+                            eff_full[prev_decoded.len()..].to_string()
+                        } else {
+                            String::new()
+                        };
+                        prev_decoded = eff_full;
+                        if !delta.is_empty() {
+                            for ev in parser.push(&delta) {
+                                if !send_event(ev, &tx, &req_id, created, &model_name) {
+                                    return false;
+                                }
+                            }
+                        }
+                        if stopped {
+                            hit_stop_seq = true;
+                            return false;
+                        }
+                        true
+                    },
+                );
+                match res {
+                    Ok(out) => (if hit_stop_seq { "stop" } else { out.finish_reason }, out.gen_ids.len(), out.cached_tokens),
+                    Err(_) => ("stop", acc_ids.len(), 0),
+                }
+            };
+
             for ev in parser.finish() {
                 if !send_event(ev, &tx, &req_id, created, &model_name) {
                     break;
                 }
             }
-            let prompt_len = prompt_ids.len();
-            let (finish, comp_toks, cached_tokens) = match res {
-                Ok(out) => (out.finish_reason, out.gen_ids.len(), out.cached_tokens),
-                Err(_) => ("stop", acc_ids.len(), 0),
-            };
             let eff_finish = if parser.tool_calls_emitted() > 0 {
                 "tool_calls"
             } else {
@@ -645,6 +1100,151 @@ async fn chat_completions_handler(State(st): State<ServerState>, Json(req): Json
         });
         let stream = ReceiverStream::new(rx);
         Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CodeVerifyReq {
+    problem: String,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    starter_code: Option<String>,
+    #[serde(default)]
+    system_prompt: Option<String>,
+    #[serde(default)]
+    test_cases: Vec<IoTestCase>,
+    #[serde(default)]
+    test_code: Option<String>,
+    #[serde(default)]
+    max_rounds: Option<usize>,
+    #[serde(default)]
+    timeout_s: Option<f64>,
+    #[serde(default = "default_max_tokens")]
+    max_tokens: usize,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    think_budget: Option<usize>,
+}
+
+async fn code_verify_handler(State(st): State<ServerState>, Json(req): Json<CodeVerifyReq>) -> Response {
+    let permit = match st.admission.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => return err_response(StatusCode::SERVICE_UNAVAILABLE, "server shutting down"),
+    };
+    let req_id = format!("verify-{}", uuid::Uuid::new_v4());
+    let created = unix_ts();
+    let max_new = req.max_tokens.max(512);
+    let lang_hint = CodeLang::from_str_opt(req.language.as_deref());
+    let lang_label = lang_hint.map(|l| l.label()).unwrap_or("python");
+
+    let sys_text = req.system_prompt.unwrap_or_else(|| {
+        format!(
+            "You are a Grandmaster systems & competitive programmer. Solve the problem cleanly and efficiently in {}. \
+             Output a single complete, runnable solution inside a ```{} ... ``` block.",
+            if lang_hint == Some(CodeLang::Rust) { "Rust (edition 2021, stdlib only)" } else { "Python 3 (stdlib only)" },
+            lang_label
+        )
+    });
+
+    let mut user_text = req.problem.clone();
+    if let Some(ref starter) = req.starter_code {
+        if !starter.trim().is_empty() {
+            user_text.push_str(&format!(
+                "\n\nComplete the following starter code (keep exact signatures):\n```{}\n{}\n```",
+                lang_label, starter
+            ));
+        }
+    }
+
+    let messages = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: serde_json::Value::String(sys_text),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: serde_json::Value::String(user_text),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        },
+    ];
+
+    let mut spec = if req.test_cases.is_empty() && req.test_code.is_none() {
+        auto_spec_from_messages(&messages)
+    } else {
+        CodeVerifySpec {
+            lang: lang_hint,
+            io_cases: req.test_cases,
+            test_code: req.test_code,
+            max_rounds: 3,
+            timeout_s: 3.0,
+        }
+    };
+    if let Some(l) = lang_hint {
+        spec.lang = Some(l);
+    }
+    if let Some(mr) = req.max_rounds {
+        spec.max_rounds = mr.clamp(1, 5);
+    }
+    if let Some(ts) = req.timeout_s {
+        spec.timeout_s = ts.clamp(0.5, 20.0);
+    }
+
+    let st_bg = st.clone();
+    let effort_bg = req.reasoning_effort.or_else(|| Some("high".to_string()));
+    let think_bg = req.think_budget;
+
+    let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        run_execution_verify(
+            &st_bg.pipeline,
+            &st_bg.tokenizer,
+            &messages,
+            &spec,
+            effort_bg.as_deref(),
+            think_bg,
+            max_new,
+            |_| true,
+        )
+    })
+    .await;
+
+    match res {
+        Ok(Ok(vr)) => {
+            let (reasoning, visible) = split_reasoning(&vr.deep.raw_text, vr.deep.started_think);
+            Json(serde_json::json!({
+                "id": req_id,
+                "object": "code.verification",
+                "created": created,
+                "model": format!("{}-verify", st.served_model_name),
+                "passed": vr.eval.all_passed,
+                "compiled": vr.eval.compiled,
+                "passed_tests": vr.eval.passed_tests,
+                "total_tests": vr.eval.total_tests,
+                "rounds_used": vr.rounds_used,
+                "language": vr.eval.lang.label(),
+                "code": vr.eval.code,
+                "summary": vr.eval.summary,
+                "cases": vr.eval.cases,
+                "content": visible,
+                "reasoning_content": reasoning,
+                "usage": {
+                    "completion_tokens": vr.deep.completion_tokens,
+                    "cached_tokens": vr.deep.cached_tokens,
+                }
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -1106,6 +1706,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 .route("/health", get(health_handler))
                 .route("/v1/models", get(models_handler))
                 .route("/v1/chat/completions", post(chat_completions_handler))
+                .route("/v1/code/verify", post(code_verify_handler))
                 .route("/v1/completions", post(completions_handler))
                 .route("/v1/profiler/summary", get(profiler_summary_handler))
                 .route("/v1/profiler/dashboard", get(profiler_dashboard_handler))

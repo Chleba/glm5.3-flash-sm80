@@ -177,6 +177,32 @@ impl DFlash2Cache {
         }
         Ok(())
     }
+
+    /// Async GPU-local D2D copy of DFlash2 sliding-window ring buffer directly into another slot.
+    pub fn copy_to(&self, dst: &mut DFlash2Cache) -> Result<(), String> {
+        dst.ctx_len = self.ctx_len;
+        for i in 0..self.k_ctx.len() {
+            unsafe {
+                check(
+                    glm5_kernels::glm5_memcpy_d2d_async(
+                        dst.k_ctx[i].as_mut_ptr(),
+                        self.k_ctx[i].as_ptr(),
+                        self.k_ctx[i].bytes,
+                    ),
+                    "df_clone_k",
+                )?;
+                check(
+                    glm5_kernels::glm5_memcpy_d2d_async(
+                        dst.v_ctx[i].as_mut_ptr(),
+                        self.v_ctx[i].as_ptr(),
+                        self.v_ctx[i].bytes,
+                    ),
+                    "df_clone_v",
+                )?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// GPU-resident snapshot of DFlash2's 2048-token sliding-window KV ring buffer (40 MiB) for exact prefix caching.

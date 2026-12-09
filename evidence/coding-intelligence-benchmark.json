@@ -1,0 +1,422 @@
+{
+  "base_url": "http://127.0.0.1:8000",
+  "num_problems": 12,
+  "models": {
+    "glm-5.3-flash@low": {
+      "passed": 6,
+      "total": 12,
+      "pass_rate_pct": 50.0,
+      "total_time_s": 121.8,
+      "problems": [
+        {
+          "id": "sql_where_3vl",
+          "passed": false,
+          "elapsed_s": 15.88,
+          "completion_tokens": 1908,
+          "cached_tokens": 0,
+          "error": "rt eval_where(\"a = 1 AND b = 2\", {\"a\": 1, \"b\": 2}) is True\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/tmpsapcxlo7.py\", line 257, in eval_where\n    p = _Parser(_tokenize(expr), row)\n                ^^^^^^^^^^^^^^^\n  File \"/tmp/tmpsapcxlo7.py\", line 24, in _tokenize\n    raise ValueError(f\"Bad token at {pos}: {expr[pos:pos+10]!r}\")\nValueError: Bad token at 1: ' = 1 AND b'"
+        },
+        {
+          "id": "tarjan_multigraph",
+          "passed": true,
+          "elapsed_s": 5.23,
+          "completion_tokens": 560,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "cron_next_trigger",
+          "passed": false,
+          "elapsed_s": 6.54,
+          "completion_tokens": 690,
+          "cached_tokens": 0,
+          "error": "all last):\n  File \"/tmp/tmpw755ry76.py\", line 69, in <module>\n    assert next_cron_time(\"0 0 29 2 *\", \"2096-02-29T00:00\") == \"2104-02-29T00:00\"  # 2100 is NOT a leap year!\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/tmpw755ry76.py\", line 62, in next_cron_time\n    raise ValueError(\"No matching time found within 4 years\")\nValueError: No matching time found within 4 years"
+        },
+        {
+          "id": "json_patch_rfc6902",
+          "passed": true,
+          "elapsed_s": 9.64,
+          "completion_tokens": 1402,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "exact_rational_calc",
+          "passed": true,
+          "elapsed_s": 10.12,
+          "completion_tokens": 1205,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "interval_set_64bit",
+          "passed": false,
+          "elapsed_s": 5.73,
+          "completion_tokens": 740,
+          "cached_tokens": 0,
+          "error": "Traceback (most recent call last):\n  File \"/tmp/tmpohryl3x0.py\", line 86, in <module>\n    assert s.intervals() == [(10, 15), (25, 30)] and s.total_length() == 10\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError"
+        },
+        {
+          "id": "semver_resolver",
+          "passed": true,
+          "elapsed_s": 8.33,
+          "completion_tokens": 1041,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "buddy_allocator_bughunt",
+          "passed": true,
+          "elapsed_s": 3.14,
+          "completion_tokens": 450,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "regex_backref",
+          "passed": false,
+          "elapsed_s": 20.84,
+          "completion_tokens": 2237,
+          "cached_tokens": 0,
+          "error": "le \"/tmp/tmpzvm8cx_6.py\", line 11, in parse_alt\n    branches = [parse_concat()]\n                ^^^^^^^^^^^^^^\n  File \"/tmp/tmpzvm8cx_6.py\", line 24, in parse_concat\n    items.append(parse_repeat())\n                 ^^^^^^^^^^^^^^\n  File \"/tmp/tmpzvm8cx_6.py\", line 35, in parse_repeat\n    pos += 1\n    ^^^\nUnboundLocalError: cannot access local variable 'pos' where it is not associated with a value"
+        },
+        {
+          "id": "lru_ttl_cache",
+          "passed": true,
+          "elapsed_s": 2.78,
+          "completion_tokens": 420,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "lex_topo_or_cycle",
+          "passed": false,
+          "elapsed_s": 16.27,
+          "completion_tokens": 1618,
+          "cached_tokens": 0,
+          "error": "Traceback (most recent call last):\n  File \"/tmp/tmptenx8dpa.py\", line 122, in <module>\n    assert kind == \"cycle\" and res == [0, 1]\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError"
+        },
+        {
+          "id": "myers_diff_patch",
+          "passed": false,
+          "elapsed_s": 17.33,
+          "completion_tokens": 1627,
+          "cached_tokens": 0,
+          "error": "Traceback (most recent call last):\n  File \"/tmp/tmp7j1_esev.py\", line 114, in <module>\n    assert apply_patch(old, p) == new, f\"Failed on {old!r} -> {new!r}\"\n           ^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/tmp7j1_esev.py\", line 79, in apply_patch\n    raise ValueError(\"delete position mismatch: expected %d, got %d\" % (oi, idx))\nValueError: delete position mismatch: expected 0, got 2"
+        }
+      ]
+    },
+    "glm-5.3-flash@max": {
+      "passed": 3,
+      "total": 12,
+      "pass_rate_pct": 25.0,
+      "total_time_s": 433.8,
+      "problems": [
+        {
+          "id": "sql_where_3vl",
+          "passed": false,
+          "elapsed_s": 39.83,
+          "completion_tokens": 4096,
+          "cached_tokens": 0,
+          "error": "File \"/tmp/tmpqcheyi97.py\", line 3\n    1. **Tokenizer** \u2014 handles quoted strings with `''` escapes, numbers, identifiers/keywords, operators.\n                     ^\nSyntaxError: invalid character '\u2014' (U+2014)"
+        },
+        {
+          "id": "tarjan_multigraph",
+          "passed": false,
+          "elapsed_s": 29.36,
+          "completion_tokens": 2700,
+          "cached_tokens": 0,
+          "error": "TIMEOUT (>10s)"
+        },
+        {
+          "id": "cron_next_trigger",
+          "passed": true,
+          "elapsed_s": 34.36,
+          "completion_tokens": 3395,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "json_patch_rfc6902",
+          "passed": false,
+          "elapsed_s": 38.21,
+          "completion_tokens": 4096,
+          "cached_tokens": 0,
+          "error": "File \"/tmp/tmpln9ufvhe.py\", line 1\n    ```python\n    ^\nSyntaxError: invalid syntax"
+        },
+        {
+          "id": "exact_rational_calc",
+          "passed": false,
+          "elapsed_s": 36.97,
+          "completion_tokens": 4096,
+          "cached_tokens": 0,
+          "error": "File \"/tmp/tmpq7hc6tfs.py\", line 1\n    ```python\n    ^\nSyntaxError: invalid syntax"
+        },
+        {
+          "id": "interval_set_64bit",
+          "passed": false,
+          "elapsed_s": 28.93,
+          "completion_tokens": 3193,
+          "cached_tokens": 0,
+          "error": "Traceback (most recent call last):\n  File \"/tmp/tmpw4clbweh.py\", line 155, in <module>\n    assert s.intervals() == [(10, 30)] and s.total_length() == 20\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError"
+        },
+        {
+          "id": "semver_resolver",
+          "passed": false,
+          "elapsed_s": 38.68,
+          "completion_tokens": 4096,
+          "cached_tokens": 0,
+          "error": "File \"/tmp/tmp4ad3_7c9.py\", line 1\n    ```python\n    ^\nSyntaxError: invalid syntax"
+        },
+        {
+          "id": "buddy_allocator_bughunt",
+          "passed": true,
+          "elapsed_s": 23.17,
+          "completion_tokens": 2507,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "regex_backref",
+          "passed": false,
+          "elapsed_s": 54.17,
+          "completion_tokens": 4096,
+          "cached_tokens": 0,
+          "error": "File \"/tmp/tmp19nz5nnp.py\", line 1\n    def repeat_match(node, min, max, pos, groups, cont):\nIndentationError: unexpected indent"
+        },
+        {
+          "id": "lru_ttl_cache",
+          "passed": true,
+          "elapsed_s": 35.2,
+          "completion_tokens": 3494,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "lex_topo_or_cycle",
+          "passed": false,
+          "elapsed_s": 31.45,
+          "completion_tokens": 2934,
+          "cached_tokens": 0,
+          "error": "Traceback (most recent call last):\n  File \"/tmp/tmpipcbugrc.py\", line 112, in <module>\n    kind, res = topo_or_min_cycle(4, [(2, 3), (0, 3), (0, 3)])\n                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/tmpipcbugrc.py\", line 31, in topo_or_min_cycle\n    v0 = min(on_cycle)\n         ^^^^^^^^^^^^^\nValueError: min() iterable argument is empty"
+        },
+        {
+          "id": "myers_diff_patch",
+          "passed": false,
+          "elapsed_s": 43.48,
+          "completion_tokens": 4096,
+          "cached_tokens": 0,
+          "error": "File \"/tmp/tmpbo4no5bk.py\", line 1\n    ```python\n    ^\nSyntaxError: invalid syntax"
+        }
+      ]
+    },
+    "glm-5.3-flash-think": {
+      "passed": 6,
+      "total": 12,
+      "pass_rate_pct": 50.0,
+      "total_time_s": 668.9,
+      "problems": [
+        {
+          "id": "sql_where_3vl",
+          "passed": false,
+          "elapsed_s": 66.69,
+          "completion_tokens": 7496,
+          "cached_tokens": 0,
+          "error": "          ^^^^^^^^^^^^^^^^^\n  File \"/tmp/tmpr_05fbj5.py\", line 79, in _parse_not\n    return self._parse_predicate()\n           ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/tmpr_05fbj5.py\", line 97, in _parse_predicate\n    self._expect('PUNCT', ')')\n  File \"/tmp/tmpr_05fbj5.py\", line 34, in _expect\n    raise ValueError(f\"Expected {kind} {val!r}, got {k} {v!r}\")\nValueError: Expected PUNCT ')', got PUNCT ','"
+        },
+        {
+          "id": "tarjan_multigraph",
+          "passed": true,
+          "elapsed_s": 40.96,
+          "completion_tokens": 4237,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "cron_next_trigger",
+          "passed": true,
+          "elapsed_s": 48.87,
+          "completion_tokens": 4910,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "json_patch_rfc6902",
+          "passed": true,
+          "elapsed_s": 62.55,
+          "completion_tokens": 6685,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "exact_rational_calc",
+          "passed": true,
+          "elapsed_s": 49.73,
+          "completion_tokens": 5224,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "interval_set_64bit",
+          "passed": false,
+          "elapsed_s": 49.73,
+          "completion_tokens": 5536,
+          "cached_tokens": 0,
+          "error": "Traceback (most recent call last):\n  File \"/tmp/tmp5radbnq4.py\", line 145, in <module>\n    assert s.intervals() == [(10, 15), (25, 30)] and s.total_length() == 10\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError"
+        },
+        {
+          "id": "semver_resolver",
+          "passed": true,
+          "elapsed_s": 65.74,
+          "completion_tokens": 7938,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "buddy_allocator_bughunt",
+          "passed": true,
+          "elapsed_s": 24.55,
+          "completion_tokens": 2719,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "regex_backref",
+          "passed": false,
+          "elapsed_s": 78.42,
+          "completion_tokens": 8192,
+          "cached_tokens": 0,
+          "error": "File \"/tmp/tmp3sbs8v04.py\", line 1\n    ```python\n    ^\nSyntaxError: invalid syntax"
+        },
+        {
+          "id": "lru_ttl_cache",
+          "passed": false,
+          "elapsed_s": 68.24,
+          "completion_tokens": 7567,
+          "cached_tokens": 0,
+          "error": "File \"/tmp/tmpcv7c14vx.py\", line 1\n    ```python\n    ^\nSyntaxError: invalid syntax"
+        },
+        {
+          "id": "lex_topo_or_cycle",
+          "passed": false,
+          "elapsed_s": 58.27,
+          "completion_tokens": 5884,
+          "cached_tokens": 0,
+          "error": "Traceback (most recent call last):\n  File \"/tmp/tmplpn42vwy.py\", line 183, in <module>\n    assert kind == \"cycle\" and res == [1, 2, 4]\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError"
+        },
+        {
+          "id": "myers_diff_patch",
+          "passed": false,
+          "elapsed_s": 55.19,
+          "completion_tokens": 5821,
+          "cached_tokens": 0,
+          "error": "Traceback (most recent call last):\n  File \"/tmp/tmpiley73jx.py\", line 171, in <module>\n    assert len(p_big) <= 4, f\"Patch not minimal: {len(p_big)} ops\"\n           ^^^^^^^^^^^^^^^\nAssertionError: Patch not minimal: 5 ops"
+        }
+      ]
+    },
+    "glm-5.3-flash-pro": {
+      "passed": 8,
+      "total": 12,
+      "pass_rate_pct": 66.7,
+      "total_time_s": 1081.3,
+      "problems": [
+        {
+          "id": "sql_where_3vl",
+          "passed": true,
+          "elapsed_s": 121.13,
+          "completion_tokens": 10756,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "tarjan_multigraph",
+          "passed": false,
+          "elapsed_s": 67.84,
+          "completion_tokens": 7174,
+          "cached_tokens": 0,
+          "error": "Traceback (most recent call last):\n  File \"/tmp/tmpds4ax7ra.py\", line 111, in <module>\n    assert find_bridges_and_articulations(6, [(0, 1), (4, 5), (5, 3), (3, 4)]) == (\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError"
+        },
+        {
+          "id": "cron_next_trigger",
+          "passed": true,
+          "elapsed_s": 72.88,
+          "completion_tokens": 6606,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "json_patch_rfc6902",
+          "passed": true,
+          "elapsed_s": 116.32,
+          "completion_tokens": 9305,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "exact_rational_calc",
+          "passed": true,
+          "elapsed_s": 76.35,
+          "completion_tokens": 6947,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "interval_set_64bit",
+          "passed": true,
+          "elapsed_s": 81.69,
+          "completion_tokens": 6974,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "semver_resolver",
+          "passed": true,
+          "elapsed_s": 108.45,
+          "completion_tokens": 9567,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "buddy_allocator_bughunt",
+          "passed": true,
+          "elapsed_s": 51.34,
+          "completion_tokens": 4600,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "regex_backref",
+          "passed": false,
+          "elapsed_s": 129.7,
+          "completion_tokens": 11022,
+          "cached_tokens": 0,
+          "error": "File \"/tmp/tmph3s3wk15.py\", line 1\n    ```python\n    ^\nSyntaxError: invalid syntax"
+        },
+        {
+          "id": "lru_ttl_cache",
+          "passed": true,
+          "elapsed_s": 98.18,
+          "completion_tokens": 9526,
+          "cached_tokens": 0,
+          "error": ""
+        },
+        {
+          "id": "lex_topo_or_cycle",
+          "passed": false,
+          "elapsed_s": 83.59,
+          "completion_tokens": 7607,
+          "cached_tokens": 0,
+          "error": "Traceback (most recent call last):\n  File \"/tmp/tmpv462f6e7.py\", line 162, in <module>\n    assert kind == \"cycle\" and res == [0, 1]\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError"
+        },
+        {
+          "id": "myers_diff_patch",
+          "passed": false,
+          "elapsed_s": 73.86,
+          "completion_tokens": 6528,
+          "cached_tokens": 0,
+          "error": "Traceback (most recent call last):\n  File \"/tmp/tmpo_f6xdqr.py\", line 106, in <module>\n    p = make_patch(old, new)\n        ^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/tmpo_f6xdqr.py\", line 15, in make_patch\n    a = _split_lines(old)\n        ^^^^^^^^^^^^\nNameError: name '_split_lines' is not defined"
+        }
+      ]
+    }
+  }
+}
