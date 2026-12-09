@@ -4,7 +4,7 @@ A zero-Python, native **Rust + CUDA (`sm_80`)** multimodal inference engine buil
 
 ## Highlights
 
-- **Zero Python runtime:** Single compiled Rust + native `sm_80` SASS binary (`glm53f-sm80`) serving an OpenAI-compatible multimodal + tool-calling HTTP/SSE API (`/v1/models`, `/v1/chat/completions` with text, `image_url`, `tools`/`tool_choice`/`tool_calls`/`role: "tool"`, `/v1/completions`).
+- **Zero Python runtime:** Single compiled Rust + native `sm_80` SASS binary (`glm53f-sm80`) serving an OpenAI-compatible multimodal + tool-calling HTTP/SSE API (`/v1/models`, `/v1/chat/completions` with text, `image_url`, `tools`/`tool_choice`/`tool_calls`/`role: "tool"`, `/v1/completions`) plus a real-time animated web dashboard at `/dashboard` (`/api/telemetry`).
 - **Native OpenAI Tool Calling & Exact Multi-Turn Prefix Caching (Coding-Agent Ready):**
   - Full GLM-5.3 `chat_template.jinja` parity (`# Tools`, `tool_choice`, `<tool_call>`/`<arg_key>`/`<arg_value>` XML schema-aware parser, consecutive `role: "tool"` grouping & `tool_call_id` reordering, zero-leak incremental SSE `delta.tool_calls` streaming with `finish_reason: "tool_calls"`).
   - Exact hybrid **DSA KV + KDA recurrent + DFlash2 ring-buffer** prefix caching across 3 levels per slot (`Live`, `Ckpt[0]` prompt-end snapshot so even thinking-stripped agent turns get ~99% hits, and `Ckpt[1]` system+tools preamble snapshot for instant hits on brand-new chats; reports `usage.prompt_tokens_details.cached_tokens`).

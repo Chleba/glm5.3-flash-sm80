@@ -1,0 +1,1421 @@
+//! Real-time Telemetry Hub & Modern Animated Web Dashboard (`/dashboard`, `/api/telemetry`).
+//!
+//! Zero external CDN dependencies (100% self-contained HTML + CSS + Canvas/SVG).
+//! Zero hot-path decode overhead: GPU expert histograms are only read (~8 us/GPU) when a dashboard
+//! client has actively polled within the last 5 seconds, and `nvidia-smi` runs on a 1.5s background timer.
+
+use glm5_engine::pipeline::{now_epoch_ms, LayerMeta, PipelineEngine, StageStaticMeta};
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GpuHwInfo {
+    pub index: i32,
+    pub name: String,
+    pub mem_used_mib: u64,
+    pub mem_total_mib: u64,
+    pub util_pct: u64,
+    pub temp_c: u64,
+    pub power_w: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryPoint {
+    pub ts_ms: u64,
+    pub decode_tps: f64,
+    pub prefill_tps: f64,
+    pub active_reqs: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StageLiveSnapshot {
+    pub gpu_id: i32,
+    pub layer_start: usize,
+    pub layer_end: usize,
+    pub fixed_gib: f64,
+    pub experts_gib: f64,
+    pub total_hbm_gib: f64,
+    pub has_vision: bool,
+    pub has_dflash2: bool,
+    pub phase: &'static str,
+    pub active_now: bool,
+    pub tokens_processed: u64,
+    pub steps: u64,
+    pub last_batch_s: usize,
+    pub last_step_ms: f64,
+    pub last_active_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SlotLiveSnapshot {
+    pub slot_id: usize,
+    pub phase: &'static str,
+    pub seq_len: usize,
+    pub max_seq: usize,
+    pub cached_tokens: usize,
+    pub cur_k: usize,
+    pub decode_tps: f64,
+    pub last_hit_kind: &'static str,
+    pub live_cache_len: usize,
+    pub ckpt0_cache_len: usize,
+    pub ckpt1_cache_len: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TopExpertItem {
+    pub layer: usize,
+    pub expert: usize,
+    pub delta: u32,
+    pub total: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExpertMatrixSnapshot {
+    pub first_layer: usize,
+    pub num_layers: usize,
+    pub num_experts: usize,
+    pub total_max: u32,
+    pub delta_max: u32,
+    pub cumulative: Vec<Vec<u32>>,
+    pub delta: Vec<Vec<u32>>,
+    pub top_live: Vec<TopExpertItem>,
+    pub top_total: Vec<TopExpertItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TelemetryPayload {
+    pub now_ms: u64,
+    pub uptime_s: u64,
+    pub model_name: String,
+    pub max_seq_len: usize,
+    pub num_slots: usize,
+    pub total_kv_tokens: usize,
+    pub dflash2_enabled: bool,
+    pub vision_enabled: bool,
+    pub active_requests: usize,
+    pub live_decode_tps: f64,
+    pub live_prefill_tps: f64,
+    pub peak_decode_tps: f64,
+    pub last_decode_tps: f64,
+    pub last_prefill_tps: f64,
+    pub last_ttft_ms: f64,
+    pub total_requests: u64,
+    pub total_prompt_tokens: u64,
+    pub total_prefilled_tokens: u64,
+    pub total_cached_tokens: u64,
+    pub total_generated_tokens: u64,
+    pub cache_hits_live: u64,
+    pub cache_hits_ckpt0: u64,
+    pub cache_hits_ckpt1: u64,
+    pub cache_misses: u64,
+    pub dflash2_steps: u64,
+    pub dflash2_accepted_drafts: u64,
+    pub dflash2_mean_tok_per_step: f64,
+    pub dflash2_active_now: bool,
+    pub vision_images_encoded: u64,
+    pub vision_last_ms: f64,
+    pub vision_active_now: bool,
+    pub layers: Vec<LayerMeta>,
+    pub stages: Vec<StageLiveSnapshot>,
+    pub slots: Vec<SlotLiveSnapshot>,
+    pub gpus: Vec<GpuHwInfo>,
+    pub history: Vec<HistoryPoint>,
+    pub experts: ExpertMatrixSnapshot,
+}
+
+struct SamplerState {
+    history: VecDeque<HistoryPoint>,
+    live_decode_tps: f64,
+    live_prefill_tps: f64,
+    peak_decode_tps: f64,
+    prev_experts: Vec<Vec<u32>>,
+    last_experts: ExpertMatrixSnapshot,
+    last_hist_read_ms: u64,
+}
+
+pub struct DashboardHub {
+    pipeline: Arc<PipelineEngine>,
+    served_model_name: String,
+    max_seq_len: usize,
+    gpu_hw: Arc<Mutex<Vec<GpuHwInfo>>>,
+    sampler: Arc<Mutex<SamplerState>>,
+    last_viewer_ms: Arc<AtomicU64>,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl DashboardHub {
+    pub fn start(
+        pipeline: Arc<PipelineEngine>,
+        served_model_name: String,
+        max_seq_len: usize,
+    ) -> Arc<Self> {
+        let n_experts = pipeline.tc.n_routed_experts.max(1);
+        let first_moe_layer = pipeline
+            .telemetry
+            .layers_meta
+            .iter()
+            .find(|l| l.n_experts > 0)
+            .map(|l| l.layer_idx)
+            .unwrap_or(3);
+        let n_moe_layers = pipeline
+            .telemetry
+            .layers_meta
+            .iter()
+            .filter(|l| l.n_experts > 0)
+            .count();
+
+        let empty_mat = vec![vec![0u32; n_experts]; n_moe_layers];
+        let gpu_hw = Arc::new(Mutex::new(poll_nvidia_smi()));
+        let sampler = Arc::new(Mutex::new(SamplerState {
+            history: VecDeque::with_capacity(64),
+            live_decode_tps: 0.0,
+            live_prefill_tps: 0.0,
+            peak_decode_tps: 0.0,
+            prev_experts: empty_mat.clone(),
+            last_experts: ExpertMatrixSnapshot {
+                first_layer: first_moe_layer,
+                num_layers: n_moe_layers,
+                num_experts: n_experts,
+                total_max: 0,
+                delta_max: 0,
+                cumulative: empty_mat.clone(),
+                delta: empty_mat,
+                top_live: Vec::new(),
+                top_total: Vec::new(),
+            },
+            last_hist_read_ms: 0,
+        }));
+        let last_viewer_ms = Arc::new(AtomicU64::new(0));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        // 1. Background nvidia-smi poller (every 1.5s, never blocks HTTP handlers)
+        {
+            let hw_ref = gpu_hw.clone();
+            let stop = stop_flag.clone();
+            let _ = thread::Builder::new()
+                .name("glm5-smi-poll".into())
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(1500));
+                        let snap = poll_nvidia_smi();
+                        if !snap.is_empty() {
+                            *hw_ref.lock().unwrap() = snap;
+                        }
+                    }
+                });
+        }
+
+        // 2. Background 500ms speed sparkline & conditional expert-histogram sampler
+        {
+            let pipe = pipeline.clone();
+            let samp = sampler.clone();
+            let viewer = last_viewer_ms.clone();
+            let stop = stop_flag.clone();
+            let _ = thread::Builder::new()
+                .name("glm5-tel-sampler".into())
+                .spawn(move || {
+                    let mut prev_gen = pipe.telemetry.total_generated_tokens.load(Ordering::Relaxed);
+                    let mut prev_pre = pipe.telemetry.total_prefilled_tokens.load(Ordering::Relaxed);
+                    let mut prev_t = std::time::Instant::now();
+                    while !stop.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(500));
+                        let dt = prev_t.elapsed().as_secs_f64().max(0.1);
+                        prev_t = std::time::Instant::now();
+                        let now_ms = now_epoch_ms();
+
+                        let cur_gen = pipe.telemetry.total_generated_tokens.load(Ordering::Relaxed);
+                        let cur_pre = pipe.telemetry.total_prefilled_tokens.load(Ordering::Relaxed);
+                        let d_gen = cur_gen.saturating_sub(prev_gen);
+                        let d_pre = cur_pre.saturating_sub(prev_pre);
+                        prev_gen = cur_gen;
+                        prev_pre = cur_pre;
+
+                        let dec_tps = d_gen as f64 / dt;
+                        let pre_tps = d_pre as f64 / dt;
+                        let active = pipe.active_requests();
+
+                        // Only read GPU expert histograms if a browser dashboard tab polled in the last 5s!
+                        let viewer_recent = now_ms.saturating_sub(viewer.load(Ordering::Relaxed)) <= 5000;
+                        let new_hist = if viewer_recent {
+                            pipe.read_expert_hist().ok()
+                        } else {
+                            None
+                        };
+
+                        let mut g = samp.lock().unwrap();
+                        g.live_decode_tps = dec_tps;
+                        g.live_prefill_tps = pre_tps;
+                        if dec_tps > g.peak_decode_tps {
+                            g.peak_decode_tps = dec_tps;
+                        }
+                        if g.history.len() >= 60 {
+                            g.history.pop_front();
+                        }
+                        g.history.push_back(HistoryPoint {
+                            ts_ms: now_ms,
+                            decode_tps: (dec_tps * 10.0).round() / 10.0,
+                            prefill_tps: (pre_tps * 10.0).round() / 10.0,
+                            active_reqs: active,
+                        });
+
+                        if let Some(rows) = new_hist {
+                            update_expert_snapshot(&mut g, rows, first_moe_layer, n_moe_layers, n_experts, now_ms);
+                        }
+                    }
+                });
+        }
+
+        Arc::new(Self {
+            pipeline,
+            served_model_name,
+            max_seq_len,
+            gpu_hw,
+            sampler,
+            last_viewer_ms,
+            stop_flag,
+        })
+    }
+
+    pub fn snapshot(&self) -> TelemetryPayload {
+        let now_ms = now_epoch_ms();
+        self.last_viewer_ms.store(now_ms, Ordering::Relaxed);
+
+        // If the browser just opened the page and no histogram has been read in >1s, grab one right away!
+        let need_fresh_hist = {
+            let g = self.sampler.lock().unwrap();
+            now_ms.saturating_sub(g.last_hist_read_ms) > 1000
+        };
+        if need_fresh_hist {
+            if let Ok(rows) = self.pipeline.read_expert_hist() {
+                let mut g = self.sampler.lock().unwrap();
+                let fl = g.last_experts.first_layer;
+                let nl = g.last_experts.num_layers;
+                let ne = g.last_experts.num_experts;
+                update_expert_snapshot(&mut g, rows, fl, nl, ne, now_ms);
+            }
+        }
+
+        let tel = &self.pipeline.telemetry;
+        let active_reqs = self.pipeline.active_requests();
+        let cache_lens = self.pipeline.slot_cache_lengths();
+
+        let stages: Vec<StageLiveSnapshot> = tel
+            .stages_meta
+            .iter()
+            .enumerate()
+            .map(|(i, sm): (usize, &StageStaticMeta)| {
+                let sa = &tel.stages[i];
+                let last_ms = sa.last_active_ms.load(Ordering::Relaxed);
+                let active_now = now_ms.saturating_sub(last_ms) <= 900;
+                let phase_code = if active_now {
+                    sa.phase.load(Ordering::Relaxed)
+                } else {
+                    0
+                };
+                StageLiveSnapshot {
+                    gpu_id: sm.gpu_id,
+                    layer_start: sm.layer_start,
+                    layer_end: sm.layer_end,
+                    fixed_gib: (sm.fixed_gib * 100.0).round() / 100.0,
+                    experts_gib: (sm.experts_gib * 100.0).round() / 100.0,
+                    total_hbm_gib: (sm.total_hbm_gib * 100.0).round() / 100.0,
+                    has_vision: sm.has_vision,
+                    has_dflash2: sm.has_dflash2,
+                    phase: match phase_code {
+                        1 => "prefill",
+                        2 => "decode",
+                        3 => "vision",
+                        4 => "dflash2",
+                        _ => "idle",
+                    },
+                    active_now,
+                    tokens_processed: sa.tokens_processed.load(Ordering::Relaxed),
+                    steps: sa.steps.load(Ordering::Relaxed),
+                    last_batch_s: sa.last_batch_s.load(Ordering::Relaxed),
+                    last_step_ms: (sa.last_step_us.load(Ordering::Relaxed) as f64) / 1000.0,
+                    last_active_ms: last_ms,
+                }
+            })
+            .collect();
+
+        let slots: Vec<SlotLiveSnapshot> = tel
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(sid, sl)| {
+                let (live_c, ckpt0_c, ckpt1_c) = cache_lens.get(sid).copied().unwrap_or((0, 0, 0));
+                let phase_code = sl.phase.load(Ordering::Relaxed);
+                let hit_code = sl.last_hit_kind.load(Ordering::Relaxed);
+                SlotLiveSnapshot {
+                    slot_id: sid,
+                    phase: match phase_code {
+                        1 => "prefill",
+                        2 => "decode",
+                        _ => "idle",
+                    },
+                    seq_len: sl.seq_len.load(Ordering::Relaxed),
+                    max_seq: self.pipeline.max_seq_per_slot,
+                    cached_tokens: sl.cached_tokens.load(Ordering::Relaxed),
+                    cur_k: sl.cur_k.load(Ordering::Relaxed),
+                    decode_tps: (sl.decode_tps_x10.load(Ordering::Relaxed) as f64) / 10.0,
+                    last_hit_kind: match hit_code {
+                        1 => "Live",
+                        2 => "Ckpt[0]",
+                        3 => "Ckpt[1]",
+                        _ => "Miss",
+                    },
+                    live_cache_len: live_c,
+                    ckpt0_cache_len: ckpt0_c,
+                    ckpt1_cache_len: ckpt1_c,
+                }
+            })
+            .collect();
+
+        let df_steps = tel.dflash2_steps.load(Ordering::Relaxed);
+        let df_acc = tel.dflash2_accepted_drafts.load(Ordering::Relaxed);
+        let df_mean = if df_steps > 0 {
+            1.0 + (df_acc as f64 / df_steps as f64)
+        } else {
+            0.0
+        };
+        let df_active = now_ms.saturating_sub(tel.dflash2_last_active_ms.load(Ordering::Relaxed)) <= 900;
+        let vis_active = now_ms.saturating_sub(tel.vision_last_active_ms.load(Ordering::Relaxed)) <= 1500;
+
+        let (live_dec, live_pre, peak_dec, history, experts) = {
+            let g = self.sampler.lock().unwrap();
+            (
+                (g.live_decode_tps * 10.0).round() / 10.0,
+                (g.live_prefill_tps * 10.0).round() / 10.0,
+                (g.peak_decode_tps * 10.0).round() / 10.0,
+                g.history.iter().cloned().collect(),
+                g.last_experts.clone(),
+            )
+        };
+        let gpus = self.gpu_hw.lock().unwrap().clone();
+
+        TelemetryPayload {
+            now_ms,
+            uptime_s: now_ms.saturating_sub(tel.started_epoch_ms) / 1000,
+            model_name: self.served_model_name.clone(),
+            max_seq_len: self.max_seq_len,
+            num_slots: self.pipeline.num_slots,
+            total_kv_tokens: self.pipeline.total_kv_tokens,
+            dflash2_enabled: self.pipeline.has_dflash2,
+            vision_enabled: self.pipeline.vision_cfg.is_some(),
+            active_requests: active_reqs,
+            live_decode_tps: live_dec,
+            live_prefill_tps: live_pre,
+            peak_decode_tps: peak_dec,
+            last_decode_tps: (tel.last_decode_tps_x10.load(Ordering::Relaxed) as f64) / 10.0,
+            last_prefill_tps: (tel.last_prefill_tps_x10.load(Ordering::Relaxed) as f64) / 10.0,
+            last_ttft_ms: (tel.last_ttft_ms_x10.load(Ordering::Relaxed) as f64) / 10.0,
+            total_requests: tel.total_requests.load(Ordering::Relaxed),
+            total_prompt_tokens: tel.total_prompt_tokens.load(Ordering::Relaxed),
+            total_prefilled_tokens: tel.total_prefilled_tokens.load(Ordering::Relaxed),
+            total_cached_tokens: tel.total_cached_tokens.load(Ordering::Relaxed),
+            total_generated_tokens: tel.total_generated_tokens.load(Ordering::Relaxed),
+            cache_hits_live: tel.cache_hits_live.load(Ordering::Relaxed),
+            cache_hits_ckpt0: tel.cache_hits_ckpt0.load(Ordering::Relaxed),
+            cache_hits_ckpt1: tel.cache_hits_ckpt1.load(Ordering::Relaxed),
+            cache_misses: tel.cache_misses.load(Ordering::Relaxed),
+            dflash2_steps: df_steps,
+            dflash2_accepted_drafts: df_acc,
+            dflash2_mean_tok_per_step: (df_mean * 100.0).round() / 100.0,
+            dflash2_active_now: df_active,
+            vision_images_encoded: tel.vision_images_encoded.load(Ordering::Relaxed),
+            vision_last_ms: (tel.vision_last_ms_x10.load(Ordering::Relaxed) as f64) / 10.0,
+            vision_active_now: vis_active,
+            layers: tel.layers_meta.clone(),
+            stages,
+            slots,
+            gpus,
+            history,
+            experts,
+        }
+    }
+
+    pub fn reset(&self) -> Result<(), String> {
+        self.pipeline.reset_telemetry()?;
+        let mut g = self.sampler.lock().unwrap();
+        g.peak_decode_tps = 0.0;
+        g.history.clear();
+        for row in &mut g.prev_experts {
+            row.fill(0);
+        }
+        for row in &mut g.last_experts.cumulative {
+            row.fill(0);
+        }
+        for row in &mut g.last_experts.delta {
+            row.fill(0);
+        }
+        g.last_experts.total_max = 0;
+        g.last_experts.delta_max = 0;
+        g.last_experts.top_live.clear();
+        g.last_experts.top_total.clear();
+        Ok(())
+    }
+}
+
+impl Drop for DashboardHub {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+    }
+}
+
+fn update_expert_snapshot(
+    g: &mut SamplerState,
+    rows: Vec<(usize, Vec<u32>)>,
+    first_layer: usize,
+    n_layers: usize,
+    n_experts: usize,
+    now_ms: u64,
+) {
+    let mut cum = vec![vec![0u32; n_experts]; n_layers];
+    let mut delta = vec![vec![0u32; n_experts]; n_layers];
+    let mut total_max = 0u32;
+    let mut delta_max = 0u32;
+    let mut live_list: Vec<TopExpertItem> = Vec::new();
+    let mut total_list: Vec<TopExpertItem> = Vec::new();
+
+    for (layer_idx, counts) in rows {
+        if layer_idx < first_layer {
+            continue;
+        }
+        let r = layer_idx - first_layer;
+        if r >= n_layers {
+            continue;
+        }
+        let prev_row = &g.prev_experts[r];
+        for (e, &c) in counts.iter().take(n_experts).enumerate() {
+            let d = c.saturating_sub(prev_row[e]);
+            cum[r][e] = c;
+            delta[r][e] = d;
+            if c > total_max {
+                total_max = c;
+            }
+            if d > delta_max {
+                delta_max = d;
+            }
+            if d > 0 {
+                live_list.push(TopExpertItem {
+                    layer: layer_idx,
+                    expert: e,
+                    delta: d,
+                    total: c,
+                });
+            }
+            if c > 0 {
+                total_list.push(TopExpertItem {
+                    layer: layer_idx,
+                    expert: e,
+                    delta: d,
+                    total: c,
+                });
+            }
+        }
+    }
+
+    live_list.sort_by(|a, b| b.delta.cmp(&a.delta).then_with(|| b.total.cmp(&a.total)));
+    live_list.truncate(12);
+    total_list.sort_by(|a, b| b.total.cmp(&a.total));
+    total_list.truncate(12);
+
+    g.prev_experts = cum.clone();
+    g.last_experts = ExpertMatrixSnapshot {
+        first_layer,
+        num_layers: n_layers,
+        num_experts: n_experts,
+        total_max,
+        delta_max,
+        cumulative: cum,
+        delta,
+        top_live: live_list,
+        top_total: total_list,
+    };
+    g.last_hist_read_ms = now_ms;
+}
+
+fn poll_nvidia_smi() -> Vec<GpuHwInfo> {
+    let out = match Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut res = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let idx = parts[0].parse::<i32>().unwrap_or(0);
+        let name = parts[1].to_string();
+        let mem_used = parts[2].parse::<f64>().unwrap_or(0.0) as u64;
+        let mem_total = parts[3].parse::<f64>().unwrap_or(0.0) as u64;
+        let util = parts[4].parse::<f64>().unwrap_or(0.0) as u64;
+        let temp = parts[5].parse::<f64>().unwrap_or(0.0) as u64;
+        let power = parts[6].parse::<f64>().unwrap_or(0.0);
+        res.push(GpuHwInfo {
+            index: idx,
+            name,
+            mem_used_mib: mem_used,
+            mem_total_mib: mem_total,
+            util_pct: util,
+            temp_c: temp,
+            power_w: (power * 10.0).round() / 10.0,
+        });
+    }
+    res
+}
+
+pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>glm53f-sm80 · Live Neural Engine Dashboard</title>
+<style>
+  :root {
+    --bg: #07090f;
+    --bg2: #0d1220;
+    --card: rgba(16, 22, 38, 0.72);
+    --card-border: rgba(148, 163, 184, 0.14);
+    --text: #e8eefc;
+    --muted: #8b9bb8;
+    --cyan: #22d3ee;
+    --emerald: #10b981;
+    --violet: #a78bfa;
+    --amber: #f59e0b;
+    --rose: #f43f5e;
+    --blue: #3b82f6;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background:
+      radial-gradient(1200px 600px at 15% -10%, rgba(34,211,238,0.11), transparent 60%),
+      radial-gradient(900px 500px at 88% 0%, rgba(167,139,250,0.12), transparent 55%),
+      linear-gradient(180deg, #06080f 0%, #0a0f1d 100%);
+    color: var(--text);
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    min-height: 100vh;
+    padding: 20px 24px 40px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1520px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+
+  /* Header */
+  header {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 14px;
+    padding: 14px 20px;
+    background: var(--card); backdrop-filter: blur(14px);
+    border: 1px solid var(--card-border); border-radius: 16px;
+    box-shadow: 0 12px 40px rgba(0,0,0,0.35);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo-dot {
+    width: 12px; height: 12px; border-radius: 50%; background: var(--emerald);
+    box-shadow: 0 0 14px var(--emerald); animation: pulseDot 2s infinite;
+  }
+  .logo-dot.busy { background: var(--cyan); box-shadow: 0 0 18px var(--cyan); animation: pulseDot 0.7s infinite; }
+  @keyframes pulseDot {
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50% { transform: scale(1.32); opacity: 0.65; }
+  }
+  .brand h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
+  .brand h1 span { color: var(--cyan); font-weight: 600; }
+  .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px;
+    border: 1px solid rgba(148,163,184,0.2); background: rgba(15,23,42,0.7); color: #cbd5e1;
+  }
+  .pill.on { border-color: rgba(34,211,238,0.38); color: var(--cyan); background: rgba(34,211,238,0.09); }
+  .pill.violet { border-color: rgba(167,139,250,0.4); color: var(--violet); background: rgba(167,139,250,0.1); }
+  .pill.amber { border-color: rgba(245,158,11,0.4); color: var(--amber); background: rgba(245,158,11,0.1); }
+  .controls { display: flex; align-items: center; gap: 8px; }
+  button.btn {
+    cursor: pointer; font-size: 12px; font-weight: 600; padding: 6px 12px; border-radius: 10px;
+    border: 1px solid var(--card-border); background: rgba(30,41,59,0.65); color: var(--text);
+    transition: all 0.16s ease;
+  }
+  button.btn:hover { border-color: rgba(34,211,238,0.5); background: rgba(34,211,238,0.14); }
+  button.btn.active { border-color: var(--cyan); color: var(--cyan); background: rgba(34,211,238,0.14); }
+
+  /* KPI Grid */
+  .kpi-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; }
+  @media (max-width: 1200px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 680px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .card {
+    background: var(--card); backdrop-filter: blur(14px);
+    border: 1px solid var(--card-border); border-radius: 16px;
+    padding: 16px 18px; position: relative; overflow: hidden;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.28);
+  }
+  .kpi-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .kpi-val {
+    font-size: 28px; font-weight: 700; letter-spacing: -0.03em; margin-top: 6px;
+    font-variant-numeric: tabular-nums; display: flex; align-items: baseline; gap: 6px;
+  }
+  .kpi-unit { font-size: 13px; font-weight: 500; color: var(--muted); }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .c-cyan { color: var(--cyan); }
+  .c-emerald { color: var(--emerald); }
+  .c-violet { color: var(--violet); }
+  .c-amber { color: var(--amber); }
+
+  /* Section header */
+  .sec-head {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    margin-bottom: 14px;
+  }
+  .sec-title { font-size: 14px; font-weight: 700; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; }
+  .sec-sub { font-size: 12px; color: var(--muted); }
+
+  /* 4-GPU Pipeline Visualizer */
+  .pipe-row {
+    display: grid;
+    grid-template-columns: 1fr 28px 1fr 28px 1fr 28px 1fr;
+    align-items: stretch; gap: 0;
+  }
+  @media (max-width: 1120px) {
+    .pipe-row { grid-template-columns: 1fr 1fr; gap: 14px; }
+    .pipe-link { display: none !important; }
+  }
+  .gpu-card {
+    background: rgba(11, 16, 30, 0.85);
+    border: 1px solid rgba(148,163,184,0.16);
+    border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 10px;
+    transition: border-color 0.25s ease, box-shadow 0.25s ease;
+  }
+  .gpu-card.active-prefill {
+    border-color: rgba(34,211,238,0.65);
+    box-shadow: 0 0 26px rgba(34,211,238,0.18), inset 0 0 18px rgba(34,211,238,0.06);
+  }
+  .gpu-card.active-decode {
+    border-color: rgba(16,185,129,0.65);
+    box-shadow: 0 0 26px rgba(16,185,129,0.18), inset 0 0 18px rgba(16,185,129,0.06);
+  }
+  .gpu-card.active-vision {
+    border-color: rgba(245,158,11,0.7);
+    box-shadow: 0 0 26px rgba(245,158,11,0.22);
+  }
+  .gpu-card.active-dflash2 {
+    border-color: rgba(167,139,250,0.7);
+    box-shadow: 0 0 26px rgba(167,139,250,0.22);
+  }
+  .gpu-top { display: flex; align-items: center; justify-content: space-between; }
+  .gpu-title { font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .stage-badge {
+    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
+    padding: 3px 8px; border-radius: 999px; background: rgba(100,116,139,0.2); color: var(--muted);
+  }
+  .stage-badge.prefill { background: rgba(34,211,238,0.18); color: var(--cyan); }
+  .stage-badge.decode { background: rgba(16,185,129,0.18); color: var(--emerald); }
+  .stage-badge.vision { background: rgba(245,158,11,0.22); color: var(--amber); }
+  .stage-badge.dflash2 { background: rgba(167,139,250,0.22); color: var(--violet); }
+
+  /* Animated PCIe connectors */
+  .pipe-link {
+    display: flex; align-items: center; justify-content: center; position: relative;
+  }
+  .pipe-rail {
+    width: 100%; height: 4px; background: rgba(148,163,184,0.16); border-radius: 99px;
+    position: relative; overflow: hidden;
+  }
+  .pipe-rail::after {
+    content: ""; position: absolute; inset: 0;
+    background: linear-gradient(90deg, transparent, var(--cyan), var(--violet), transparent);
+    transform: translateX(-100%); opacity: 0;
+  }
+  .pipe-link.flowing .pipe-rail::after {
+    opacity: 1; animation: flowBeam 0.65s linear infinite;
+  }
+  .pipe-link.flowing-decode .pipe-rail::after {
+    background: linear-gradient(90deg, transparent, var(--emerald), var(--cyan), transparent);
+    opacity: 1; animation: flowBeam 0.45s linear infinite;
+  }
+  @keyframes flowBeam {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(100%); }
+  }
+
+  /* Special module pills (Vision / DFlash2) */
+  .mod-pill {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 10px; border-radius: 10px; font-size: 11px; font-weight: 600;
+    background: rgba(30,41,59,0.55); border: 1px solid rgba(148,163,184,0.14); color: #cbd5e1;
+    transition: all 0.25s ease;
+  }
+  .mod-pill.lit-amber {
+    border-color: rgba(245,158,11,0.7); background: rgba(245,158,11,0.16); color: #fde68a;
+    box-shadow: 0 0 18px rgba(245,158,11,0.24);
+  }
+  .mod-pill.lit-violet {
+    border-color: rgba(167,139,250,0.75); background: rgba(167,139,250,0.16); color: #ddd6fe;
+    box-shadow: 0 0 18px rgba(167,139,250,0.25);
+  }
+
+  /* Layer activation tiles */
+  .layer-grid {
+    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 5px;
+  }
+  .ltile {
+    position: relative; border-radius: 7px; padding: 6px 4px; text-align: center;
+    background: rgba(30, 41, 59, 0.55); border: 1px solid rgba(148,163,184,0.12);
+    cursor: default; overflow: hidden; transition: transform 0.15s ease, border-color 0.2s ease;
+  }
+  .ltile:hover { transform: translateY(-2px); border-color: rgba(255,255,255,0.4); z-index: 2; }
+  .ltile .lid { font-size: 10px; font-weight: 700; color: #dbeafe; }
+  .ltile .ltag { font-size: 9px; color: var(--muted); margin-top: 1px; }
+  .ltile.dsa { border-color: rgba(59,130,246,0.34); background: rgba(30,58,138,0.24); }
+  .ltile.dense { border-color: rgba(245,158,11,0.32); }
+  .ltile.pulse-prefill {
+    border-color: rgba(34,211,238,0.8);
+    animation: layerWaveCyan 0.85s ease-in-out infinite;
+    animation-delay: calc(var(--li) * 32ms);
+  }
+  .ltile.pulse-decode {
+    border-color: rgba(16,185,129,0.85);
+    animation: layerWaveGreen 0.55s ease-in-out infinite;
+    animation-delay: calc(var(--li) * 20ms);
+  }
+  @keyframes layerWaveCyan {
+    0%, 100% { background: rgba(34,211,238,0.10); box-shadow: none; }
+    45% { background: rgba(34,211,238,0.36); box-shadow: 0 0 12px rgba(34,211,238,0.45); }
+  }
+  @keyframes layerWaveGreen {
+    0%, 100% { background: rgba(16,185,129,0.10); box-shadow: none; }
+    45% { background: rgba(16,185,129,0.36); box-shadow: 0 0 12px rgba(16,185,129,0.45); }
+  }
+
+  /* Hardware bars */
+  .hw-meta { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .bar-bg { width: 100%; height: 6px; border-radius: 99px; background: rgba(148,163,184,0.14); overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 99px; transition: width 0.45s cubic-bezier(.22,1,.36,1); }
+
+  /* Two-column lower rows */
+  .split-main { display: grid; grid-template-columns: 2.2fr 1fr; gap: 16px; }
+  .split-half { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; }
+  @media (max-width: 1060px) { .split-main, .split-half { grid-template-columns: 1fr; } }
+
+  /* Expert Heatmap Canvas */
+  .canvas-box { position: relative; width: 100%; }
+  #expertCanvas {
+    width: 100%; height: 290px; display: block; border-radius: 10px;
+    background: #060913; border: 1px solid rgba(148,163,184,0.14); cursor: crosshair;
+  }
+  #speedCanvas {
+    width: 100%; height: 205px; display: block; border-radius: 10px;
+    background: rgba(6, 9, 19, 0.7); border: 1px solid rgba(148,163,184,0.12);
+  }
+  .tooltip {
+    position: fixed; pointer-events: none; z-index: 99; display: none;
+    padding: 8px 11px; border-radius: 10px; font-size: 12px; line-height: 1.45;
+    background: rgba(9, 13, 25, 0.95); border: 1px solid rgba(34,211,238,0.45);
+    color: var(--text); box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Top Experts list */
+  .exp-list { display: flex; flex-direction: column; gap: 7px; }
+  .exp-row { display: grid; grid-template-columns: 76px 1fr 64px; align-items: center; gap: 8px; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .exp-tag { font-weight: 700; color: #dbeafe; }
+  .exp-bar-bg { height: 7px; border-radius: 99px; background: rgba(148,163,184,0.12); overflow: hidden; }
+  .exp-bar { height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--cyan), var(--violet)); transition: width 0.35s ease; }
+
+  /* Slots table */
+  .slot-list { display: flex; flex-direction: column; gap: 10px; }
+  .slot-item {
+    padding: 11px 13px; border-radius: 12px;
+    background: rgba(11,16,30,0.75); border: 1px solid rgba(148,163,184,0.13);
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .slot-item.busy { border-color: rgba(16,185,129,0.5); }
+  .slot-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; }
+  .legend { display: flex; align-items: center; gap: 12px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
+  .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-right: 4px; vertical-align: middle; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div id="liveDot" class="logo-dot"></div>
+      <div>
+        <h1>glm53f-sm80 <span>· Live Engine Dashboard</span></h1>
+        <div class="sub" id="subTitle">Connecting to native Rust + CUDA SM80 pipeline...</div>
+      </div>
+    </div>
+    <div class="pills" id="featurePills"></div>
+    <div class="controls">
+      <button id="btnPause" class="btn" onclick="togglePause()">Pause</button>
+      <button class="btn" onclick="resetTelemetry()">Reset</button>
+    </div>
+  </header>
+
+  <!-- Hero KPI Strip -->
+  <section class="kpi-grid">
+    <div class="card">
+      <div class="kpi-label">Live Decode Speed</div>
+      <div class="kpi-val c-emerald"><span id="kDec">0.0</span><span class="kpi-unit">tok/s</span></div>
+      <div class="kpi-sub">Peak: <b id="kPeak">0.0</b> · Last: <b id="kLastDec">0.0</b> tok/s</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Prefill &amp; TTFT</div>
+      <div class="kpi-val c-cyan"><span id="kTtft">0.0</span><span class="kpi-unit">ms</span></div>
+      <div class="kpi-sub">Last prefill: <b id="kPre">0</b> tok/s</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">DFlash2 Speculation</div>
+      <div class="kpi-val c-violet"><span id="kDfMean">0.00</span><span class="kpi-unit">tok/step</span></div>
+      <div class="kpi-sub">Steps: <b id="kDfSteps">0</b> · Acc drafts: <b id="kDfAcc">0</b></div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Prefix Cache Reuse</div>
+      <div class="kpi-val c-amber"><span id="kCachePct">0.0</span><span class="kpi-unit">%</span></div>
+      <div class="kpi-sub" id="kCacheSub">Live 0 · Ckpt0 0 · Ckpt1 0</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Active Slots</div>
+      <div class="kpi-val"><span id="kActive">0</span><span class="kpi-unit" id="kSlotsMax">/ 4</span></div>
+      <div class="kpi-sub">Total requests: <b id="kReqs">0</b></div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Tokens Processed</div>
+      <div class="kpi-val"><span id="kGenTot">0</span><span class="kpi-unit">gen</span></div>
+      <div class="kpi-sub">Cached: <b id="kCachedTot">0</b> · Vision: <b id="kVisImgs">0</b> img</div>
+    </div>
+  </section>
+
+  <!-- 4-GPU Pipeline & Animated Layer Activation Flow -->
+  <section class="card">
+    <div class="sec-head">
+      <div>
+        <div class="sec-title">4-GPU Neural Pipeline &amp; Live Layer Activations (45 Layers)</div>
+        <div class="sec-sub">Real-time stage waves across KDA linear attention, DSA sparse MLA, 288-expert MoE, Vision ViT &amp; DFlash2</div>
+      </div>
+      <div class="legend">
+        <span><i class="swatch" style="background:rgba(34,211,238,0.55)"></i>Prefill Wave</span>
+        <span><i class="swatch" style="background:rgba(16,185,129,0.55)"></i>Decode Wave</span>
+        <span><i class="swatch" style="background:rgba(59,130,246,0.55)"></i>DSA Sparse MLA</span>
+        <span><i class="swatch" style="background:rgba(245,158,11,0.55)"></i>Dense MLP / Vision</span>
+        <span><i class="swatch" style="background:rgba(167,139,250,0.55)"></i>DFlash2 Drafter</span>
+      </div>
+    </div>
+    <div class="pipe-row" id="pipeRow"></div>
+  </section>
+
+  <!-- Live 42x288 MoE Expert Heatmap + Hottest Experts -->
+  <section class="split-main">
+    <div class="card">
+      <div class="sec-head">
+        <div>
+          <div class="sec-title">MoE Routed Expert Matrix (42 Layers × 288 Experts)</div>
+          <div class="sec-sub">GPU-native zero-sync atomic counters inside CUDA Graphs · Hover any cell to inspect</div>
+        </div>
+        <div class="controls">
+          <button id="modeLive" class="btn active" onclick="setHeatMode('live')">Live Pulse</button>
+          <button id="modeCum" class="btn" onclick="setHeatMode('cum')">Cumulative</button>
+        </div>
+      </div>
+      <div class="canvas-box">
+        <canvas id="expertCanvas"></canvas>
+      </div>
+      <div class="legend" style="margin-top:8px; justify-content:space-between;">
+        <span>X-axis: Experts E0 → E287 · Y-axis: Routed Layers L3 → L44</span>
+        <span id="heatMeta">Waiting for expert routing activity...</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="sec-head">
+        <div>
+          <div class="sec-title" id="topExpTitle">Top Active Experts (Live)</div>
+          <div class="sec-sub">Hottest layer/expert pairs firing across the 4 GPUs</div>
+        </div>
+      </div>
+      <div class="exp-list" id="topExpList">
+        <div class="sec-sub">Send a prompt to see routed experts light up in real time.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Speed History Chart + Concurrent KV Slots & Prefix Cache -->
+  <section class="split-half">
+    <div class="card">
+      <div class="sec-head">
+        <div>
+          <div class="sec-title">Live Throughput History (30s Window)</div>
+          <div class="sec-sub">Aggregate decode tok/s (emerald) &amp; prefill tok/s (cyan)</div>
+        </div>
+      </div>
+      <canvas id="speedCanvas"></canvas>
+    </div>
+
+    <div class="card">
+      <div class="sec-head">
+        <div>
+          <div class="sec-title">Concurrent KV Slots &amp; Prefix Cache State</div>
+          <div class="sec-sub">Live, Prompt-End (Ckpt[0]) &amp; System+Tools (Ckpt[1]) snapshots per slot</div>
+        </div>
+      </div>
+      <div class="slot-list" id="slotList"></div>
+    </div>
+  </section>
+</div>
+
+<div id="tooltip" class="tooltip"></div>
+
+<script>
+let paused = false;
+let heatMode = 'live';
+let lastData = null;
+// Smooth phosphor decay buffer for Live Pulse mode (42 x 288 floats in 0..1)
+let glowBuf = null;
+let hoverCell = null;
+
+function fmtNum(n) {
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+  return String(Math.round(n));
+}
+
+function fmtUptime(s) {
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return (h > 0 ? h + 'h ' : '') + m + 'm ' + sec + 's';
+}
+
+function setHeatMode(m) {
+  heatMode = m;
+  document.getElementById('modeLive').classList.toggle('active', m === 'live');
+  document.getElementById('modeCum').classList.toggle('active', m === 'cum');
+  document.getElementById('topExpTitle').textContent = m === 'live' ? 'Top Active Experts (Live)' : 'Top Active Experts (Cumulative)';
+  if (lastData) renderTopExperts(lastData);
+}
+
+function togglePause() {
+  paused = !paused;
+  const b = document.getElementById('btnPause');
+  b.textContent = paused ? 'Resume' : 'Pause';
+  b.classList.toggle('active', paused);
+}
+
+async function resetTelemetry() {
+  try {
+    await fetch('/api/telemetry/reset', { method: 'POST' });
+    glowBuf = null;
+    await poll();
+  } catch (e) {}
+}
+
+function renderPipeline(d) {
+  const row = document.getElementById('pipeRow');
+  const hwMap = {};
+  (d.gpus || []).forEach(g => { hwMap[g.index] = g; });
+  const layersByGpu = [[], [], [], []];
+  (d.layers || []).forEach(l => {
+    if (l.gpu_id >= 0 && l.gpu_id < 4) layersByGpu[l.gpu_id].push(l);
+  });
+
+  let html = '';
+  d.stages.forEach((st, idx) => {
+    const hw = hwMap[st.gpu_id] || {};
+    const vramUsed = hw.mem_used_mib ? (hw.mem_used_mib / 1024).toFixed(1) : (st.fixed_gib + st.experts_gib).toFixed(1);
+    const vramTot = hw.mem_total_mib ? (hw.mem_total_mib / 1024).toFixed(1) : st.total_hbm_gib.toFixed(1);
+    const vramPct = hw.mem_total_mib ? Math.min(100, (hw.mem_used_mib / hw.mem_total_mib) * 100) : 0;
+    const util = hw.util_pct ?? 0;
+    const temp = hw.temp_c ?? 0;
+    const power = hw.power_w ? hw.power_w.toFixed(0) + 'W' : '—';
+
+    const cardCls = st.active_now ? ('active-' + st.phase) : '';
+    const pulseCls = st.active_now ? (st.phase === 'prefill' ? 'pulse-prefill' : 'pulse-decode') : '';
+
+    let modHtml = '';
+    if (st.has_vision) {
+      modHtml += `<div class="mod-pill ${d.vision_active_now ? 'lit-amber' : ''}">
+        <span>Vision ViT (24L BF16)</span>
+        <span>${d.vision_images_encoded} img · ${d.vision_last_ms.toFixed(1)} ms</span>
+      </div>`;
+    }
+    if (st.has_dflash2) {
+      modHtml += `<div class="mod-pill ${d.dflash2_active_now ? 'lit-violet' : ''}">
+        <span>DFlash2 Drafter (5L, K=7)</span>
+        <span>${d.dflash2_mean_tok_per_step.toFixed(2)} tok/step</span>
+      </div>`;
+    }
+
+    const tiles = layersByGpu[st.gpu_id].map((l, li) => {
+      const cls = [
+        'ltile',
+        l.attn_type === 'DSA' ? 'dsa' : '',
+        l.mlp_type === 'Dense' ? 'dense' : '',
+        pulseCls
+      ].filter(Boolean).join(' ');
+      const title = `Layer L${l.layer_idx} · GPU ${l.gpu_id} · ${l.attn_type} + ${l.mlp_type}${l.n_experts ? ' (' + l.n_experts + 'E)' : ''}`;
+      return `<div class="${cls}" style="--li:${li}" title="${title}">
+        <div class="lid">L${l.layer_idx}</div>
+        <div class="ltag">${l.attn_type}</div>
+      </div>`;
+    }).join('');
+
+    html += `<div class="gpu-card ${cardCls}">
+      <div class="gpu-top">
+        <div class="gpu-title">GPU ${st.gpu_id} <span style="color:var(--muted);font-weight:500">L${st.layer_start}..L${st.layer_end - 1}</span></div>
+        <span class="stage-badge ${st.phase}">${st.phase}${st.active_now && st.last_batch_s ? ' · S=' + st.last_batch_s : ''}</span>
+      </div>
+      ${modHtml}
+      <div class="layer-grid">${tiles}</div>
+      <div>
+        <div class="hw-meta">
+          <span>VRAM ${vramUsed} / ${vramTot} GiB</span>
+          <span>Util ${util}% · ${temp}°C · ${power}</span>
+        </div>
+        <div class="bar-bg" style="margin-top:5px;">
+          <div class="bar-fill" style="width:${vramPct.toFixed(1)}%;background:linear-gradient(90deg,var(--blue),var(--cyan));"></div>
+        </div>
+      </div>
+      <div class="hw-meta">
+        <span>Step: <b>${st.last_step_ms.toFixed(2)} ms</b></span>
+        <span>Tokens: <b>${fmtNum(st.tokens_processed)}</b></span>
+      </div>
+    </div>`;
+
+    if (idx < d.stages.length - 1) {
+      const nextSt = d.stages[idx + 1];
+      const flow = st.active_now || nextSt.active_now;
+      const linkCls = flow ? (st.phase === 'decode' || nextSt.phase === 'decode' ? 'flowing-decode' : 'flowing') : '';
+      html += `<div class="pipe-link ${linkCls}"><div class="pipe-rail"></div></div>`;
+    }
+  });
+  row.innerHTML = html;
+}
+
+function renderTopExperts(d) {
+  const list = heatMode === 'live'
+    ? (d.experts.top_live.length ? d.experts.top_live : d.experts.top_total)
+    : d.experts.top_total;
+  const el = document.getElementById('topExpList');
+  if (!list || !list.length) {
+    el.innerHTML = '<div class="sec-sub">Send a request to watch routed experts fire in real time.</div>';
+    return;
+  }
+  const maxVal = Math.max(1, ...list.map(x => heatMode === 'live' && x.delta > 0 ? x.delta : x.total));
+  el.innerHTML = list.map(x => {
+    const useDelta = heatMode === 'live' && x.delta > 0;
+    const val = useDelta ? x.delta : x.total;
+    const pct = Math.max(4, (val / maxVal) * 100);
+    return `<div class="exp-row">
+      <span class="exp-tag">L${x.layer} · E${x.expert}</span>
+      <div class="exp-bar-bg"><div class="exp-bar" style="width:${pct.toFixed(1)}%"></div></div>
+      <span style="text-align:right;color:${useDelta ? 'var(--cyan)' : 'var(--muted)'}">${useDelta ? '+' + fmtNum(x.delta) : fmtNum(x.total)}</span>
+    </div>`;
+  }).join('');
+}
+
+function renderSlots(d) {
+  const el = document.getElementById('slotList');
+  el.innerHTML = d.slots.map(s => {
+    const pct = s.max_seq > 0 ? Math.min(100, (s.seq_len / s.max_seq) * 100) : 0;
+    const busy = s.phase !== 'idle';
+    return `<div class="slot-item ${busy ? 'busy' : ''}">
+      <div class="slot-head">
+        <div><b>Slot ${s.slot_id}</b> &nbsp;<span class="stage-badge ${s.phase}">${s.phase}</span></div>
+        <div style="color:var(--muted);font-variant-numeric:tabular-nums;">
+          ${s.cur_k > 0 ? 'K=' + s.cur_k + ' · ' : ''}${s.decode_tps > 0 ? '<b style="color:var(--emerald)">' + s.decode_tps.toFixed(1) + ' tok/s</b>' : '—'}
+        </div>
+      </div>
+      <div class="hw-meta">
+        <span>KV ${fmtNum(s.seq_len)} / ${fmtNum(s.max_seq)} (${pct.toFixed(1)}%)</span>
+        <span>Last hit: <b>${s.last_hit_kind}</b> (${fmtNum(s.cached_tokens)})</span>
+      </div>
+      <div class="bar-bg">
+        <div class="bar-fill" style="width:${Math.max(pct, s.seq_len > 0 ? 1.2 : 0).toFixed(2)}%;background:linear-gradient(90deg,var(--emerald),var(--cyan));"></div>
+      </div>
+      <div class="hw-meta" style="font-size:10.5px;">
+        <span>Cached: Live <b>${fmtNum(s.live_cache_len)}</b> · Ckpt[0] <b>${fmtNum(s.ckpt0_cache_len)}</b> · Ckpt[1] <b>${fmtNum(s.ckpt1_cache_len)}</b></span>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function colorForHeat(t) {
+  // t in 0..1 -> smooth neon indigo -> cyan -> emerald -> amber -> white
+  if (t <= 0.001) return [10, 15, 30];
+  if (t < 0.35) {
+    const u = t / 0.35;
+    return [Math.round(14 + 20 * u), Math.round(30 + 181 * u), Math.round(70 + 168 * u)];
+  }
+  if (t < 0.7) {
+    const u = (t - 0.35) / 0.35;
+    return [Math.round(34 + 211 * u), Math.round(211 - 53 * u), Math.round(238 - 227 * u)];
+  }
+  const u = (t - 0.7) / 0.3;
+  return [Math.round(245 + 10 * u), Math.round(158 + 97 * u), Math.round(11 + 235 * u)];
+}
+
+function drawExpertCanvas() {
+  const c = document.getElementById('expertCanvas');
+  if (!c || !lastData || !lastData.experts) return;
+  const ex = lastData.experts;
+  const nl = ex.num_layers, ne = ex.num_experts;
+  if (!nl || !ne) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  const rect = c.getBoundingClientRect();
+  const W = Math.max(300, Math.floor(rect.width * dpr));
+  const H = Math.max(180, Math.floor(rect.height * dpr));
+  if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, W, H);
+
+  const padL = Math.round(36 * dpr), padT = Math.round(8 * dpr), padR = Math.round(8 * dpr), padB = Math.round(18 * dpr);
+  const gw = W - padL - padR, gh = H - padT - padB;
+  const cw = gw / ne, ch = gh / nl;
+
+  if (!glowBuf || glowBuf.length !== nl) {
+    glowBuf = Array.from({ length: nl }, () => new Float32Array(ne));
+  }
+
+  // Smooth exponential fade for Live Pulse mode
+  if (heatMode === 'live') {
+    for (let r = 0; r < nl; r++) {
+      const row = glowBuf[r];
+      for (let e = 0; e < ne; e++) row[e] *= 0.91;
+    }
+  }
+
+  const maxTot = Math.max(1, ex.total_max);
+  for (let r = 0; r < nl; r++) {
+    const y = padT + r * ch;
+    for (let e = 0; e < ne; e++) {
+      let t = 0;
+      if (heatMode === 'live') {
+        const g = glowBuf[r][e];
+        const base = ex.cumulative[r][e] > 0 ? Math.sqrt(ex.cumulative[r][e] / maxTot) * 0.22 : 0;
+        t = Math.min(1, Math.max(base, g));
+      } else {
+        t = ex.cumulative[r][e] > 0 ? Math.sqrt(ex.cumulative[r][e] / maxTot) : 0;
+      }
+      if (t <= 0.005) continue;
+      const [R, G, B] = colorForHeat(t);
+      ctx.fillStyle = `rgb(${R},${G},${B})`;
+      ctx.fillRect(padL + e * cw, y, Math.ceil(cw + 0.2), Math.ceil(ch + 0.2));
+    }
+  }
+
+  // GPU stage horizontal dividers (L13, L24, L35)
+  ctx.strokeStyle = 'rgba(148,163,184,0.28)';
+  ctx.lineWidth = Math.max(1, dpr);
+  [13, 24, 35].forEach(l => {
+    const r = l - ex.first_layer;
+    if (r > 0 && r < nl) {
+      const y = padT + r * ch;
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    }
+  });
+
+  // Axis labels
+  ctx.fillStyle = '#8b9bb8';
+  ctx.font = `${Math.round(10 * dpr)}px ui-monospace, SFMono-Regular, monospace`;
+  ctx.textAlign = 'right';
+  [3, 13, 24, 35, 44].forEach(l => {
+    const r = l - ex.first_layer;
+    if (r >= 0 && r < nl) {
+      ctx.fillText('L' + l, padL - 5 * dpr, padT + (r + 0.75) * ch);
+    }
+  });
+  ctx.textAlign = 'center';
+  [0, 72, 144, 216, 287].forEach(e => {
+    ctx.fillText('E' + e, padL + (e + 0.5) * cw, H - 4 * dpr);
+  });
+
+  // Hover highlight
+  if (hoverCell) {
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.5 * dpr;
+    ctx.strokeRect(padL + hoverCell.e * cw, padT + hoverCell.r * ch, Math.max(3 * dpr, cw), Math.max(4 * dpr, ch));
+  }
+}
+
+function drawSpeedChart(d) {
+  const c = document.getElementById('speedCanvas');
+  if (!c) return;
+  const dpr = window.devicePixelRatio || 1;
+  const rect = c.getBoundingClientRect();
+  const W = Math.max(260, Math.floor(rect.width * dpr));
+  const H = Math.max(140, Math.floor(rect.height * dpr));
+  if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, W, H);
+
+  const hist = d.history || [];
+  const padL = 44 * dpr, padR = 12 * dpr, padT = 14 * dpr, padB = 22 * dpr;
+  const gw = W - padL - padR, gh = H - padT - padB;
+  const maxDec = Math.max(20, ...hist.map(p => p.decode_tps)) * 1.15;
+
+  // Gridlines
+  ctx.strokeStyle = 'rgba(148,163,184,0.12)';
+  ctx.fillStyle = '#8b9bb8';
+  ctx.font = `${Math.round(10 * dpr)}px ui-monospace, monospace`;
+  ctx.textAlign = 'right';
+  for (let i = 0; i <= 4; i++) {
+    const y = padT + (gh * i) / 4;
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    const val = maxDec * (1 - i / 4);
+    ctx.fillText(val.toFixed(0), padL - 6 * dpr, y + 3 * dpr);
+  }
+  if (hist.length < 2) return;
+
+  // Decode area + stroke
+  const stepX = gw / Math.max(1, hist.length - 1);
+  ctx.beginPath();
+  hist.forEach((p, i) => {
+    const x = padL + i * stepX;
+    const y = padT + gh * (1 - Math.min(1, p.decode_tps / maxDec));
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = '#10b981';
+  ctx.lineWidth = 2.2 * dpr;
+  ctx.stroke();
+
+  ctx.lineTo(padL + (hist.length - 1) * stepX, padT + gh);
+  ctx.lineTo(padL, padT + gh);
+  ctx.closePath();
+  const grad = ctx.createLinearGradient(0, padT, 0, padT + gh);
+  grad.addColorStop(0, 'rgba(16,185,129,0.32)');
+  grad.addColorStop(1, 'rgba(16,185,129,0.0)');
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // Prefill normalized indicator pulses (cyan)
+  const maxPre = Math.max(500, ...hist.map(p => p.prefill_tps));
+  ctx.beginPath();
+  hist.forEach((p, i) => {
+    const x = padL + i * stepX;
+    const y = padT + gh * (1 - Math.min(1, (p.prefill_tps / maxPre) * 0.9));
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = 'rgba(34,211,238,0.75)';
+  ctx.lineWidth = 1.5 * dpr;
+  ctx.stroke();
+}
+
+function updateUI(d) {
+  lastData = d;
+  document.getElementById('liveDot').classList.toggle('busy', d.active_requests > 0);
+  document.getElementById('subTitle').textContent =
+    `${d.model_name} · ${d.num_slots} slots × ${fmtNum(d.max_seq_len)} ctx (${fmtNum(d.total_kv_tokens)} KV) · Uptime ${fmtUptime(d.uptime_s)}`;
+
+  document.getElementById('featurePills').innerHTML = [
+    `<span class="pill on">Tool Calling</span>`,
+    `<span class="pill on">Prefix Cache</span>`,
+    d.dflash2_enabled ? `<span class="pill violet">DFlash2 K=7</span>` : '',
+    d.vision_enabled ? `<span class="pill amber">Vision ViT</span>` : '',
+  ].join('');
+
+  document.getElementById('kDec').textContent = d.live_decode_tps.toFixed(1);
+  document.getElementById('kPeak').textContent = d.peak_decode_tps.toFixed(1);
+  document.getElementById('kLastDec').textContent = d.last_decode_tps.toFixed(1);
+  document.getElementById('kTtft').textContent = d.last_ttft_ms.toFixed(1);
+  document.getElementById('kPre').textContent = fmtNum(d.last_prefill_tps);
+  document.getElementById('kDfMean').textContent = d.dflash2_mean_tok_per_step.toFixed(2);
+  document.getElementById('kDfSteps').textContent = fmtNum(d.dflash2_steps);
+  document.getElementById('kDfAcc').textContent = fmtNum(d.dflash2_accepted_drafts);
+
+  const cachePct = d.total_prompt_tokens > 0 ? (d.total_cached_tokens / d.total_prompt_tokens) * 100 : 0;
+  document.getElementById('kCachePct').textContent = cachePct.toFixed(1);
+  document.getElementById('kCacheSub').textContent =
+    `Live ${d.cache_hits_live} · Ckpt0 ${d.cache_hits_ckpt0} · Ckpt1 ${d.cache_hits_ckpt1}`;
+
+  document.getElementById('kActive').textContent = d.active_requests;
+  document.getElementById('kSlotsMax').textContent = `/ ${d.num_slots}`;
+  document.getElementById('kReqs').textContent = fmtNum(d.total_requests);
+  document.getElementById('kGenTot').textContent = fmtNum(d.total_generated_tokens);
+  document.getElementById('kCachedTot').textContent = fmtNum(d.total_cached_tokens);
+  document.getElementById('kVisImgs').textContent = d.vision_images_encoded;
+
+  // Inject fresh delta flashes into phosphor glowBuf
+  const ex = d.experts;
+  if (ex && ex.num_layers > 0) {
+    if (!glowBuf || glowBuf.length !== ex.num_layers) {
+      glowBuf = Array.from({ length: ex.num_layers }, () => new Float32Array(ex.num_experts));
+    }
+    const dMax = Math.max(1, ex.delta_max);
+    let firingNow = 0;
+    for (let r = 0; r < ex.num_layers; r++) {
+      for (let e = 0; e < ex.num_experts; e++) {
+        const dv = ex.delta[r][e];
+        if (dv > 0) {
+          firingNow++;
+          glowBuf[r][e] = Math.min(1.0, Math.max(glowBuf[r][e], 0.45 + 0.55 * Math.sqrt(dv / dMax)));
+        }
+      }
+    }
+    document.getElementById('heatMeta').textContent =
+      firingNow > 0
+        ? `Live firing: ${firingNow} layer-expert pairs · Max delta +${ex.delta_max} · Max total ${fmtNum(ex.total_max)}`
+        : `Total max hits/expert: ${fmtNum(ex.total_max)} · Idle`;
+  }
+
+  renderPipeline(d);
+  renderTopExperts(d);
+  renderSlots(d);
+  drawSpeedChart(d);
+}
+
+// Interactive tooltip on MoE Expert Canvas
+const expCanvas = document.getElementById('expertCanvas');
+const tip = document.getElementById('tooltip');
+expCanvas.addEventListener('mousemove', ev => {
+  if (!lastData || !lastData.experts) return;
+  const ex = lastData.experts;
+  const rect = expCanvas.getBoundingClientRect();
+  const x = ev.clientX - rect.left, y = ev.clientY - rect.top;
+  const padL = 36, padT = 8, padR = 8, padB = 18;
+  const gw = rect.width - padL - padR, gh = rect.height - padT - padB;
+  if (x < padL || x > padL + gw || y < padT || y > padT + gh) {
+    hoverCell = null; tip.style.display = 'none'; return;
+  }
+  const e = Math.min(ex.num_experts - 1, Math.max(0, Math.floor(((x - padL) / gw) * ex.num_experts)));
+  const r = Math.min(ex.num_layers - 1, Math.max(0, Math.floor(((y - padT) / gh) * ex.num_layers)));
+  hoverCell = { r, e };
+  const layer = ex.first_layer + r;
+  const gpu = layer < 13 ? 0 : layer < 24 ? 1 : layer < 35 ? 2 : 3;
+  tip.innerHTML = `<b>Layer L${layer} · Expert E${e}</b> (GPU ${gpu})<br/>Live delta: <b style="color:var(--cyan)">+${ex.delta[r][e]}</b><br/>Total hits: <b>${ex.cumulative[r][e]}</b>`;
+  tip.style.left = (ev.clientX + 14) + 'px';
+  tip.style.top = (ev.clientY + 14) + 'px';
+  tip.style.display = 'block';
+});
+expCanvas.addEventListener('mouseleave', () => { hoverCell = null; tip.style.display = 'none'; });
+
+async function poll() {
+  if (paused) return;
+  try {
+    const r = await fetch('/api/telemetry');
+    if (r.ok) updateUI(await r.json());
+  } catch (e) {}
+}
+
+// 30fps smooth canvas animation loop for live expert afterglow fade
+function animLoop() {
+  drawExpertCanvas();
+  requestAnimationFrame(animLoop);
+}
+
+poll();
+setInterval(poll, 500);
+requestAnimationFrame(animLoop);
+</script>
+</body>
+</html>
+"##;

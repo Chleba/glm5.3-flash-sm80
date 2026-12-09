@@ -350,6 +350,14 @@ int glm5_moe_router_topk(
     float* topk_weights_out,
     int S, int E, int K, int norm_topk_prob, float scaling_factor);
 
+int glm5_moe_router_topk_hist(
+    const float* router_logits_f32,
+    const float* bias_f32,
+    int32_t* topk_idx_out,
+    float* topk_weights_out,
+    uint32_t* expert_hist_u32,
+    int S, int E, int K, int norm_topk_prob, float scaling_factor);
+
 // Batch GPU argmax: logits [S, V] F32 -> GPU d_out_ids [S] i32 (graph-captureable!)
 int glm5_argmax_batch_f32_dev(const float* logits_f32, int S, int V, int32_t* d_out_ids);
 // Batch GPU argmax + D2H copy

@@ -14,7 +14,7 @@ use crate::config::{TextConfig, VisionConfig};
 use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Snapshot};
 use crate::model::{
     sample_token, AttnWeights, BatchSlice, DsaLayerState, Glm5Engine, KdaLayerState,
-    KdaStateSnapshot, LayerState, StageRunner,
+    KdaStateSnapshot, LayerState, MlpWeights, StageRunner,
 };
 use crate::vision::{PreparedImage, VisionEncoder};
 use glm5_kernels::{
@@ -22,13 +22,150 @@ use glm5_kernels::{
     DeviceBuf,
 };
 use glm5_profiler::Phase;
+use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LayerMeta {
+    pub layer_idx: usize,
+    pub gpu_id: i32,
+    pub attn_type: &'static str,
+    pub mlp_type: &'static str,
+    pub n_experts: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StageStaticMeta {
+    pub gpu_id: i32,
+    pub layer_start: usize,
+    pub layer_end: usize,
+    pub fixed_gib: f64,
+    pub experts_gib: f64,
+    pub total_hbm_gib: f64,
+    pub has_vision: bool,
+    pub has_dflash2: bool,
+}
+
+#[derive(Default)]
+pub struct StageLiveAtomics {
+    /// 0=idle, 1=prefill, 2=decode, 3=vision, 4=dflash2
+    pub phase: AtomicUsize,
+    pub tokens_processed: AtomicU64,
+    pub steps: AtomicU64,
+    pub last_active_ms: AtomicU64,
+    pub last_batch_s: AtomicUsize,
+    pub last_step_us: AtomicU64,
+}
+
+#[derive(Default)]
+pub struct SlotLiveAtomics {
+    /// 0=idle, 1=prefill, 2=decode
+    pub phase: AtomicUsize,
+    pub seq_len: AtomicUsize,
+    pub cached_tokens: AtomicUsize,
+    pub cur_k: AtomicUsize,
+    pub decode_tps_x10: AtomicU64,
+    /// 0=miss, 1=live, 2=ckpt0, 3=ckpt1
+    pub last_hit_kind: AtomicUsize,
+    pub last_active_ms: AtomicU64,
+}
+
+pub struct LiveTelemetry {
+    pub started_epoch_ms: u64,
+    pub layers_meta: Vec<LayerMeta>,
+    pub stages_meta: Vec<StageStaticMeta>,
+    pub stages: [StageLiveAtomics; 4],
+    pub slots: Vec<SlotLiveAtomics>,
+    pub total_requests: AtomicU64,
+    pub total_prompt_tokens: AtomicU64,
+    pub total_prefilled_tokens: AtomicU64,
+    pub total_cached_tokens: AtomicU64,
+    pub total_generated_tokens: AtomicU64,
+    pub cache_hits_live: AtomicU64,
+    pub cache_hits_ckpt0: AtomicU64,
+    pub cache_hits_ckpt1: AtomicU64,
+    pub cache_misses: AtomicU64,
+    pub dflash2_steps: AtomicU64,
+    pub dflash2_accepted_drafts: AtomicU64,
+    pub dflash2_last_active_ms: AtomicU64,
+    pub vision_images_encoded: AtomicU64,
+    pub vision_last_ms_x10: AtomicU64,
+    pub vision_last_active_ms: AtomicU64,
+    pub last_ttft_ms_x10: AtomicU64,
+    pub last_prefill_tps_x10: AtomicU64,
+    pub last_decode_tps_x10: AtomicU64,
+}
+
+impl LiveTelemetry {
+    pub fn new(
+        num_slots: usize,
+        layers_meta: Vec<LayerMeta>,
+        stages_meta: Vec<StageStaticMeta>,
+    ) -> Self {
+        Self {
+            started_epoch_ms: now_epoch_ms(),
+            layers_meta,
+            stages_meta,
+            stages: [
+                StageLiveAtomics::default(),
+                StageLiveAtomics::default(),
+                StageLiveAtomics::default(),
+                StageLiveAtomics::default(),
+            ],
+            slots: (0..num_slots).map(|_| SlotLiveAtomics::default()).collect(),
+            total_requests: AtomicU64::new(0),
+            total_prompt_tokens: AtomicU64::new(0),
+            total_prefilled_tokens: AtomicU64::new(0),
+            total_cached_tokens: AtomicU64::new(0),
+            total_generated_tokens: AtomicU64::new(0),
+            cache_hits_live: AtomicU64::new(0),
+            cache_hits_ckpt0: AtomicU64::new(0),
+            cache_hits_ckpt1: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+            dflash2_steps: AtomicU64::new(0),
+            dflash2_accepted_drafts: AtomicU64::new(0),
+            dflash2_last_active_ms: AtomicU64::new(0),
+            vision_images_encoded: AtomicU64::new(0),
+            vision_last_ms_x10: AtomicU64::new(0),
+            vision_last_active_ms: AtomicU64::new(0),
+            last_ttft_ms_x10: AtomicU64::new(0),
+            last_prefill_tps_x10: AtomicU64::new(0),
+            last_decode_tps_x10: AtomicU64::new(0),
+        }
+    }
+
+    pub fn reset_counters(&self) {
+        for s in &self.stages {
+            s.tokens_processed.store(0, Ordering::Relaxed);
+            s.steps.store(0, Ordering::Relaxed);
+        }
+        self.total_requests.store(0, Ordering::Relaxed);
+        self.total_prompt_tokens.store(0, Ordering::Relaxed);
+        self.total_prefilled_tokens.store(0, Ordering::Relaxed);
+        self.total_cached_tokens.store(0, Ordering::Relaxed);
+        self.total_generated_tokens.store(0, Ordering::Relaxed);
+        self.cache_hits_live.store(0, Ordering::Relaxed);
+        self.cache_hits_ckpt0.store(0, Ordering::Relaxed);
+        self.cache_hits_ckpt1.store(0, Ordering::Relaxed);
+        self.cache_misses.store(0, Ordering::Relaxed);
+        self.dflash2_steps.store(0, Ordering::Relaxed);
+        self.dflash2_accepted_drafts.store(0, Ordering::Relaxed);
+        self.vision_images_encoded.store(0, Ordering::Relaxed);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadMode {
@@ -104,6 +241,13 @@ enum StageMsg {
         accept_len: usize,
         next_anchor: Option<i32>,
         reply: SyncSender<Result<Vec<i32>, String>>,
+    },
+    ReadExpertHist {
+        acc: Vec<(usize, Vec<u32>)>,
+        reply: SyncSender<Result<Vec<(usize, Vec<u32>)>, String>>,
+    },
+    ResetExpertHist {
+        ack: Option<SyncSender<Result<(), String>>>,
     },
     Shutdown,
 }
@@ -377,6 +521,14 @@ impl SlotPool {
         g.free.push(id);
         self.cv.notify_one();
     }
+
+    pub fn cache_lengths(&self) -> Vec<(usize, usize, usize)> {
+        let g = self.inner.lock().unwrap();
+        g.caches
+            .iter()
+            .map(|c| (c.live_tokens.len(), c.ckpt_tokens[0].len(), c.ckpt_tokens[1].len()))
+            .collect()
+    }
 }
 
 pub struct SlotLease {
@@ -424,6 +576,7 @@ pub struct PipelineEngine {
     pool: Arc<SlotPool>,
     active_requests: Arc<AtomicUsize>,
     next_aux_seq: AtomicU64,
+    pub telemetry: Arc<LiveTelemetry>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -448,6 +601,40 @@ impl PipelineEngine {
         let dflash2_sliding_window = engine.dflash2.as_ref().map(|d| d.cfg.sliding_window).unwrap_or(0);
         let tap_layers: Option<Vec<usize>> = engine.dflash2.as_ref().map(|d| d.tap_layers_0based.clone());
         let dflash_dev = engine.dflash2.as_ref().map(|d| d.dev).unwrap_or(3);
+
+        // Snapshot static layer & GPU topology for live dashboard telemetry before moving stages into workers
+        let mut layers_meta: Vec<LayerMeta> = Vec::with_capacity(tc.num_hidden_layers);
+        let mut stages_meta: Vec<StageStaticMeta> = Vec::with_capacity(num_stages);
+        for (stage_idx, st) in engine.stages.iter().enumerate() {
+            stages_meta.push(StageStaticMeta {
+                gpu_id: st.dev,
+                layer_start: st.layer_start,
+                layer_end: st.layer_end,
+                fixed_gib: st.fixed_bytes as f64 / 1073741824.0,
+                experts_gib: st.expert_bytes as f64 / 1073741824.0,
+                total_hbm_gib: st.total_hbm_bytes as f64 / 1073741824.0,
+                has_vision: stage_idx == 0 && engine.vision.is_some(),
+                has_dflash2: stage_idx + 1 == num_stages && engine.dflash2.is_some(),
+            });
+            for lw in &st.layers {
+                let attn_type = match lw.attn {
+                    AttnWeights::Kda(_) => "KDA",
+                    AttnWeights::Dsa(_) => "DSA",
+                };
+                let (mlp_type, n_experts) = match &lw.mlp {
+                    MlpWeights::Dense(_) => ("Dense", 0),
+                    MlpWeights::Moe(m) => ("MoE", m.experts.len()),
+                };
+                layers_meta.push(LayerMeta {
+                    layer_idx: lw.layer_idx,
+                    gpu_id: st.dev,
+                    attn_type,
+                    mlp_type,
+                    n_experts,
+                });
+            }
+        }
+        let telemetry = Arc::new(LiveTelemetry::new(num_slots, layers_meta, stages_meta));
 
         // Allocate per-slot DFlash2Caches + 2 prefix-cache snapshots on GPU 3 first so upstream stages know exact tap destination pointers!
         let mut slot_df_caches: Vec<Option<DFlash2Cache>> = Vec::with_capacity(num_slots);
@@ -832,6 +1019,7 @@ impl PipelineEngine {
             let df_snaps = if is_last { df_snaps_opt.take().unwrap() } else { Vec::new() };
             let active_w = active_requests.clone();
             let aux_ready_w = aux_ready_seq.clone();
+            let tel_w = telemetry.clone();
 
             let handle = thread::Builder::new()
                 .name(format!("glm5-gpu{}", st.dev))
@@ -859,6 +1047,7 @@ impl PipelineEngine {
                         df_snaps,
                         active_w,
                         aux_ready_w,
+                        tel_w,
                     );
                 })
                 .map_err(|e| format!("spawn gpu{} worker: {}", stage_idx, e))?;
@@ -886,8 +1075,41 @@ impl PipelineEngine {
             pool: Arc::new(SlotPool::new(num_slots)),
             active_requests,
             next_aux_seq: AtomicU64::new(1),
+            telemetry,
             workers,
         })
+    }
+
+    pub fn active_requests(&self) -> usize {
+        self.active_requests.load(Ordering::Relaxed)
+    }
+
+    pub fn slot_cache_lengths(&self) -> Vec<(usize, usize, usize)> {
+        self.pool.cache_lengths()
+    }
+
+    /// Read live GPU-side MoE expert activation counts (`(layer_idx, Vec<u32>)` for all 42 MoE layers).
+    /// Copies only ~11 KiB per GPU (~8 us) with zero impact on CUDA Graphs.
+    pub fn read_expert_hist(&self) -> Result<Vec<(usize, Vec<u32>)>, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.stage0_tx
+            .send(StageMsg::ReadExpertHist {
+                acc: Vec::with_capacity(self.tc.num_hidden_layers),
+                reply: tx,
+            })
+            .map_err(|_| "pipeline closed".to_string())?;
+        rx.recv().map_err(|_| "expert hist reply dropped".to_string())?
+    }
+
+    /// Reset GPU-side MoE expert activation histograms and global telemetry counters.
+    pub fn reset_telemetry(&self) -> Result<(), String> {
+        self.telemetry.reset_counters();
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.stage0_tx
+            .send(StageMsg::ResetExpertHist { ack: Some(tx) })
+            .map_err(|_| "pipeline closed".to_string())?;
+        rx.recv().map_err(|_| "reset expert hist ack dropped".to_string())??;
+        Ok(())
     }
 
     pub fn acquire_slot(&self) -> SlotLease {
@@ -1262,9 +1484,30 @@ impl PipelineEngine {
         let matched = pmatch.matched_len();
         lease.committed = false;
 
+        let sid = lease.meta.slot_id;
+        let slot_tel = &self.telemetry.slots[sid];
+        struct SlotPhaseGuard<'a>(&'a SlotLiveAtomics);
+        impl<'a> Drop for SlotPhaseGuard<'a> {
+            fn drop(&mut self) {
+                self.0.phase.store(0, Ordering::Relaxed);
+                self.0.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
+            }
+        }
+        let _slot_guard = SlotPhaseGuard(slot_tel);
+        self.telemetry.total_requests.fetch_add(1, Ordering::Relaxed);
+        self.telemetry.total_prompt_tokens.fetch_add(prompt_ids.len() as u64, Ordering::Relaxed);
+        self.telemetry.total_cached_tokens.fetch_add(matched as u64, Ordering::Relaxed);
+        self.telemetry.total_prefilled_tokens.fetch_add((prompt_ids.len() - matched) as u64, Ordering::Relaxed);
+        slot_tel.phase.store(1, Ordering::Relaxed);
+        slot_tel.cached_tokens.store(matched, Ordering::Relaxed);
+        slot_tel.seq_len.store(matched, Ordering::Relaxed);
+        slot_tel.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
+
         let t_pre = std::time::Instant::now();
         match pmatch {
             PrefixMatch::Live(m) => {
+                self.telemetry.cache_hits_live.fetch_add(1, Ordering::Relaxed);
+                slot_tel.last_hit_kind.store(1, Ordering::Relaxed);
                 lease.cache_state.invalidate_above(m);
                 lease.meta.seq_len = m;
                 lease.meta.pending_accept = 0;
@@ -1280,6 +1523,13 @@ impl PipelineEngine {
                 );
             }
             PrefixMatch::Ckpt(idx, m) => {
+                if idx == 0 {
+                    self.telemetry.cache_hits_ckpt0.fetch_add(1, Ordering::Relaxed);
+                    slot_tel.last_hit_kind.store(2, Ordering::Relaxed);
+                } else {
+                    self.telemetry.cache_hits_ckpt1.fetch_add(1, Ordering::Relaxed);
+                    slot_tel.last_hit_kind.store(3, Ordering::Relaxed);
+                }
                 lease.cache_state.invalidate_above(m);
                 self.restore_snapshot(lease.meta.slot_id, idx)?;
                 lease.meta.seq_len = m;
@@ -1297,6 +1547,8 @@ impl PipelineEngine {
                 );
             }
             PrefixMatch::None => {
+                self.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
+                slot_tel.last_hit_kind.store(0, Ordering::Relaxed);
                 lease.cache_state.clear_all();
                 self.reset_slot(&mut lease.meta)?;
             }
@@ -1366,6 +1618,15 @@ impl PipelineEngine {
             lease.cache_state.ckpt_has_dflash[0] = use_dflash;
         }
         let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+        let prefilled_cnt = (prompt_ids.len() - matched).max(1) as f64;
+        self.telemetry.last_ttft_ms_x10.store((prefill_ms * 10.0) as u64, Ordering::Relaxed);
+        let prefill_tps = prefilled_cnt / (prefill_ms / 1000.0).max(1e-4);
+        self.telemetry.last_prefill_tps_x10.store((prefill_tps * 10.0) as u64, Ordering::Relaxed);
+        slot_tel.phase.store(2, Ordering::Relaxed);
+        slot_tel.seq_len.store(lease.meta.seq_len, Ordering::Relaxed);
+        slot_tel.cur_k.store(lease.meta.cur_k, Ordering::Relaxed);
+        slot_tel.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
+        let t_dec = std::time::Instant::now();
 
         let mut fed_tokens: Vec<i32> = if !has_images {
             let mut v = Vec::with_capacity(prompt_ids.len() + max_new);
@@ -1389,6 +1650,7 @@ impl PipelineEngine {
                 finish_reason = "stop";
             } else {
                 gen_ids.push(first_tok);
+                self.telemetry.total_generated_tokens.fetch_add(1, Ordering::Relaxed);
                 let should_continue = on_new_tokens(&[first_tok]) && gen_ids.len() < max_new;
                 if !should_continue {
                     finish_reason = if gen_ids.len() >= max_new { "length" } else { "stop" };
@@ -1469,6 +1731,12 @@ impl PipelineEngine {
                         if !has_images {
                             fed_tokens.extend_from_slice(&verify_block[..accept_len]);
                         }
+                        self.telemetry.dflash2_steps.fetch_add(1, Ordering::Relaxed);
+                        self.telemetry.dflash2_accepted_drafts.fetch_add(accepted_drafts as u64, Ordering::Relaxed);
+                        self.telemetry.dflash2_last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
+                        slot_tel.seq_len.store(lease.meta.seq_len, Ordering::Relaxed);
+                        slot_tel.cur_k.store(k_ver, Ordering::Relaxed);
+                        slot_tel.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
 
                         let mut chunk_emit = Vec::new();
                         let mut hit_stop = false;
@@ -1485,8 +1753,15 @@ impl PipelineEngine {
                                 break;
                             }
                         }
-                        if !chunk_emit.is_empty() && !on_new_tokens(&chunk_emit) {
-                            hit_stop = true;
+                        if !chunk_emit.is_empty() {
+                            self.telemetry.total_generated_tokens.fetch_add(chunk_emit.len() as u64, Ordering::Relaxed);
+                            let dec_s = t_dec.elapsed().as_secs_f64().max(1e-3);
+                            let tps10 = ((gen_ids.len() as f64 / dec_s) * 10.0) as u64;
+                            slot_tel.decode_tps_x10.store(tps10, Ordering::Relaxed);
+                            self.telemetry.last_decode_tps_x10.store(tps10, Ordering::Relaxed);
+                            if !on_new_tokens(&chunk_emit) {
+                                hit_stop = true;
+                            }
                         }
                         if hit_stop {
                             break;
@@ -1511,6 +1786,16 @@ impl PipelineEngine {
                     break;
                 }
                 gen_ids.push(next_tok);
+                self.telemetry.total_generated_tokens.fetch_add(1, Ordering::Relaxed);
+                slot_tel.seq_len.store(lease.meta.seq_len, Ordering::Relaxed);
+                slot_tel.cur_k.store(0, Ordering::Relaxed);
+                slot_tel.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
+                if gen_ids.len() > 1 {
+                    let dec_s = t_dec.elapsed().as_secs_f64().max(1e-3);
+                    let tps10 = ((gen_ids.len() as f64 / dec_s) * 10.0) as u64;
+                    slot_tel.decode_tps_x10.store(tps10, Ordering::Relaxed);
+                    self.telemetry.last_decode_tps_x10.store(tps10, Ordering::Relaxed);
+                }
                 if !on_new_tokens(&[next_tok]) {
                     break;
                 }
@@ -1538,6 +1823,16 @@ impl PipelineEngine {
                     break;
                 }
                 gen_ids.push(next_tok);
+                self.telemetry.total_generated_tokens.fetch_add(1, Ordering::Relaxed);
+                slot_tel.seq_len.store(lease.meta.seq_len, Ordering::Relaxed);
+                slot_tel.cur_k.store(0, Ordering::Relaxed);
+                slot_tel.last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
+                if gen_ids.len() > 1 {
+                    let dec_s = t_dec.elapsed().as_secs_f64().max(1e-3);
+                    let tps10 = ((gen_ids.len() as f64 / dec_s) * 10.0) as u64;
+                    slot_tel.decode_tps_x10.store(tps10, Ordering::Relaxed);
+                    self.telemetry.last_decode_tps_x10.store(tps10, Ordering::Relaxed);
+                }
                 if !on_new_tokens(&[next_tok]) {
                     break;
                 }
@@ -1612,6 +1907,7 @@ fn stage_worker_loop(
     mut slot_df_snaps: Vec<[Option<DFlash2Snapshot>; 2]>,
     active_requests: Arc<AtomicUsize>,
     aux_ready_seq: Arc<Vec<[AtomicU64; 3]>>,
+    telemetry: Arc<LiveTelemetry>,
 ) {
     if let Err(e) = st.stream.activate() {
         eprintln!("[glm5-gpu{}] failed to activate stream: {}", st.dev, e);
@@ -1694,6 +1990,10 @@ fn stage_worker_loop(
 
         match msg {
             StageMsg::EncodeImages { images, reply } => {
+                let n_imgs = images.len() as u64;
+                let t_vis = std::time::Instant::now();
+                telemetry.stages[stage_idx].phase.store(3, Ordering::Relaxed);
+                telemetry.stages[stage_idx].last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
                 let res = (|| -> Result<Arc<DeviceBuf>, String> {
                     let vis = vision
                         .as_ref()
@@ -1701,7 +2001,63 @@ fn stage_worker_loop(
                     let buf = vis.encode_images(&st.stream, &st.cublas, &images)?;
                     Ok(Arc::new(buf))
                 })();
+                let vis_ms10 = (t_vis.elapsed().as_secs_f64() * 10000.0) as u64;
+                telemetry.vision_images_encoded.fetch_add(n_imgs, Ordering::Relaxed);
+                telemetry.vision_last_ms_x10.store(vis_ms10, Ordering::Relaxed);
+                telemetry.vision_last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
+                telemetry.stages[stage_idx].last_step_us.store(t_vis.elapsed().as_micros() as u64, Ordering::Relaxed);
+                telemetry.stages[stage_idx].last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
                 let _ = reply.send(res);
+            }
+            StageMsg::ReadExpertHist { mut acc, reply } => {
+                let res = (|| -> Result<(), String> {
+                    st.stream.activate()?;
+                    for lw in &st.layers {
+                        if let MlpWeights::Moe(ref moe) = lw.mlp {
+                            let n_e = moe.experts.len();
+                            let mut counts = vec![0u32; n_e];
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts_mut(counts.as_mut_ptr() as *mut u8, n_e * 4)
+                            };
+                            moe.d_expert_hist.copy_to_host_async(bytes)?;
+                            acc.push((lw.layer_idx, counts));
+                        }
+                    }
+                    st.stream.sync()
+                })();
+                if is_last {
+                    let _ = reply.send(res.map(|_| acc));
+                } else if let Some(ref ntx) = next_ctrl_tx {
+                    if let Err(e) = res {
+                        let _ = reply.send(Err(e));
+                    } else {
+                        let _ = ntx.send(StageMsg::ReadExpertHist { acc, reply });
+                    }
+                }
+            }
+            StageMsg::ResetExpertHist { ack } => {
+                let res = (|| -> Result<(), String> {
+                    st.stream.activate()?;
+                    for lw in &st.layers {
+                        if let MlpWeights::Moe(ref moe) = lw.mlp {
+                            moe.d_expert_hist.zero()?;
+                        }
+                    }
+                    st.stream.sync()
+                })();
+                if is_last {
+                    if let Some(tx) = ack {
+                        let _ = tx.send(res);
+                    }
+                } else if let Some(ref ntx) = next_ctrl_tx {
+                    if res.is_err() {
+                        if let Some(tx) = ack {
+                            let _ = tx.send(res);
+                        }
+                    } else {
+                        let _ = ntx.send(StageMsg::ResetExpertHist { ack });
+                    }
+                }
             }
             StageMsg::Shutdown => {
                 if let Some(ref xl) = xfer_link {
@@ -1908,6 +2264,8 @@ fn stage_worker_loop(
                 next_anchor,
                 reply,
             } => {
+                telemetry.stages[stage_idx].phase.store(4, Ordering::Relaxed);
+                telemetry.dflash2_last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
                 let res = (|| -> Result<Vec<i32>, String> {
                     let df = dflash2.as_ref().ok_or("DFlash2 not loaded")?;
                     let dfc = slot_df_caches[slot_id]
@@ -1933,6 +2291,12 @@ fn stage_worker_loop(
                 let _ = reply.send(res);
             }
             StageMsg::Forward { job, in_ping } => {
+                let t_stage = std::time::Instant::now();
+                let phase_code = if job.s > 8 { 1 } else { 2 };
+                telemetry.stages[stage_idx].phase.store(phase_code, Ordering::Relaxed);
+                telemetry.stages[stage_idx].last_batch_s.store(job.s, Ordering::Relaxed);
+                telemetry.stages[stage_idx].last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
+                let job_s_u64 = job.s as u64;
                 let stream_bytes = job.s * tc.hc_mult * tc.hidden_size * 2;
                 let res = (|| -> Result<Option<ForwardReply>, String> {
                     st.stream.activate()?;
@@ -2293,9 +2657,17 @@ fn stage_worker_loop(
                         }
                     }
                 }
+                telemetry.stages[stage_idx].tokens_processed.fetch_add(job_s_u64, Ordering::Relaxed);
+                telemetry.stages[stage_idx].steps.fetch_add(1, Ordering::Relaxed);
+                telemetry.stages[stage_idx].last_step_us.store(t_stage.elapsed().as_micros() as u64, Ordering::Relaxed);
+                telemetry.stages[stage_idx].last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
             }
             StageMsg::ForwardBatch { jobs, in_ping } => {
+                let t_stage = std::time::Instant::now();
                 let total_s: usize = jobs.iter().map(|j| j.s).sum();
+                telemetry.stages[stage_idx].phase.store(2, Ordering::Relaxed);
+                telemetry.stages[stage_idx].last_batch_s.store(total_s, Ordering::Relaxed);
+                telemetry.stages[stage_idx].last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
                 let stream_bytes = total_s * tc.hc_mult * tc.hidden_size * 2;
                 let tap_bytes = total_s * tc.hidden_size * 2;
                 let hidden_bytes = tc.hidden_size * 2;
@@ -2551,6 +2923,10 @@ fn stage_worker_loop(
                         }
                     }
                 }
+                telemetry.stages[stage_idx].tokens_processed.fetch_add(total_s as u64, Ordering::Relaxed);
+                telemetry.stages[stage_idx].steps.fetch_add(1, Ordering::Relaxed);
+                telemetry.stages[stage_idx].last_step_us.store(t_stage.elapsed().as_micros() as u64, Ordering::Relaxed);
+                telemetry.stages[stage_idx].last_active_ms.store(now_epoch_ms(), Ordering::Relaxed);
             }
         }
     }

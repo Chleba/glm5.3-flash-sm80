@@ -9989,9 +9989,10 @@ extern "C" int glm5_mla_unabsorb_v(
 // ============================================================================
 
 // Warp-parallel MoE router top-K (32 threads per token -> ~3 us instead of ~80 us!)
+// Optional `expert_hist` (length E, u32) atomically counts routed expert hits inside CUDA Graphs!
 __global__ void moe_router_topk_kernel(
     const float* logits, const float* bias, int32_t* topk_idx, float* topk_weights,
-    int S, int E, int K, int norm_topk_prob, float scaling_factor)
+    int S, int E, int K, int norm_topk_prob, float scaling_factor, uint32_t* expert_hist)
 {
     int s = blockIdx.x;
     if (s >= S) return;
@@ -10035,8 +10036,12 @@ __global__ void moe_router_topk_kernel(
     if (lane < K) {
         float tot = __shfl_sync(0xffffffffu, w_sum, 0);
         float denom = norm_topk_prob ? (tot + 1e-20f) : 1.0f;
-        topk_idx[(size_t)s * K + lane] = s_best_idx[lane];
+        int32_t chosen = s_best_idx[lane];
+        topk_idx[(size_t)s * K + lane] = chosen;
         topk_weights[(size_t)s * K + lane] = (s_best_w[lane] / denom) * scaling_factor;
+        if (expert_hist != nullptr && chosen >= 0 && chosen < E) {
+            atomicAdd(&expert_hist[chosen], 1u);
+        }
     }
 }
 
@@ -10046,7 +10051,18 @@ extern "C" int glm5_moe_router_topk(
 {
     if (S <= 0) return 0;
     moe_router_topk_kernel<<<S, 32, 0, g_glm5_stream>>>(
-        router_logits_f32, bias_f32, topk_idx_out, topk_weights_out, S, E, K, norm_topk_prob, scaling_factor);
+        router_logits_f32, bias_f32, topk_idx_out, topk_weights_out, S, E, K, norm_topk_prob, scaling_factor, nullptr);
+    CHECK_RET(cudaGetLastError());
+    return 0;
+}
+
+extern "C" int glm5_moe_router_topk_hist(
+    const float* router_logits_f32, const float* bias_f32, int32_t* topk_idx_out, float* topk_weights_out,
+    uint32_t* expert_hist_u32, int S, int E, int K, int norm_topk_prob, float scaling_factor)
+{
+    if (S <= 0) return 0;
+    moe_router_topk_kernel<<<S, 32, 0, g_glm5_stream>>>(
+        router_logits_f32, bias_f32, topk_idx_out, topk_weights_out, S, E, K, norm_topk_prob, scaling_factor, expert_hist_u32);
     CHECK_RET(cudaGetLastError());
     return 0;
 }

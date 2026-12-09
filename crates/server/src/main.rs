@@ -1,14 +1,17 @@
+mod dashboard;
+
 use axum::{
     extract::{DefaultBodyLimit, State},
     http::StatusCode,
     response::{
         sse::{Event, KeepAlive, Sse},
-        Html, IntoResponse, Response,
+        Html, IntoResponse, Redirect, Response,
     },
     routing::{get, post},
     Json, Router,
 };
 use clap::{Parser, Subcommand};
+use dashboard::{DashboardHub, DASHBOARD_HTML};
 use glm5_engine::chat::{
     extract_tool_arg_types, format_chat_prompt, format_chat_prompt_full,
     format_chat_prompt_multimodal, normalize_reasoning_effort, parse_tool_calls, split_reasoning,
@@ -164,6 +167,7 @@ struct ServerState {
     pipeline: Arc<PipelineEngine>,
     tokenizer: Arc<Glm5Tokenizer>,
     profiler: Arc<Mutex<Profiler>>,
+    dashboard: Arc<DashboardHub>,
     admission: Arc<Semaphore>,
     served_model_name: String,
     max_seq_len: usize,
@@ -236,6 +240,26 @@ async fn models_handler(State(st): State<ServerState>) -> Json<serde_json::Value
             "prefix_caching_enabled": true
         }]
     }))
+}
+
+async fn dashboard_handler() -> Html<&'static str> {
+    Html(DASHBOARD_HTML)
+}
+
+async fn root_redirect_handler() -> Redirect {
+    Redirect::temporary("/dashboard")
+}
+
+async fn telemetry_handler(State(st): State<ServerState>) -> Json<serde_json::Value> {
+    let snap = st.dashboard.snapshot();
+    Json(serde_json::to_value(snap).unwrap_or_default())
+}
+
+async fn telemetry_reset_handler(State(st): State<ServerState>) -> Response {
+    match st.dashboard.reset() {
+        Ok(()) => Json(serde_json::json!({ "status": "ok" })).into_response(),
+        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 async fn profiler_summary_handler(State(st): State<ServerState>) -> Json<serde_json::Value> {
@@ -1062,17 +1086,23 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             );
             let prof = Profiler::new(level, model_dir.display().to_string(), 65536);
             let pipeline = Arc::new(PipelineEngine::from_engine(engine, num_slots, eff_max_seq)?);
+            let dashboard = DashboardHub::start(pipeline.clone(), served_model_name.clone(), eff_max_seq);
 
             let state = ServerState {
                 pipeline,
                 tokenizer,
                 profiler: Arc::new(Mutex::new(prof)),
+                dashboard,
                 admission: Arc::new(Semaphore::new(num_slots)),
                 served_model_name,
                 max_seq_len: eff_max_seq,
             };
 
             let app = Router::new()
+                .route("/", get(root_redirect_handler))
+                .route("/dashboard", get(dashboard_handler))
+                .route("/api/telemetry", get(telemetry_handler))
+                .route("/api/telemetry/reset", post(telemetry_reset_handler))
                 .route("/health", get(health_handler))
                 .route("/v1/models", get(models_handler))
                 .route("/v1/chat/completions", post(chat_completions_handler))
@@ -1085,8 +1115,8 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             let addr = format!("{}:{}", host, port);
             let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| format!("bind {}: {}", addr, e))?;
             eprintln!(
-                "[glm53f-sm80] OpenAI-compatible native SM80 pipelined server listening on http://{} (max_seq_len={}, slots={}, total_kv={}, vision={})",
-                addr, eff_max_seq, num_slots, total_kv_tokens, !no_vision
+                "[glm53f-sm80] OpenAI-compatible native SM80 pipelined server listening on http://{} (dashboard: http://{}/dashboard | max_seq_len={}, slots={}, total_kv={}, vision={})",
+                addr, addr, eff_max_seq, num_slots, total_kv_tokens, !no_vision
             );
             axum::serve(listener, app)
                 .with_graceful_shutdown(async {

@@ -105,6 +105,8 @@ pub struct MoeWeights {
     pub d_up_s_ptrs: DeviceBuf,
     pub d_down_p_ptrs: DeviceBuf,
     pub d_down_s_ptrs: DeviceBuf,
+    /// Graph-safe live per-expert activation counter `[n_routed_experts]` (u32, ~1.15 KiB)
+    pub d_expert_hist: DeviceBuf,
     pub single_expert_bytes: u64,
 }
 
@@ -375,6 +377,7 @@ impl LayerWeights {
             let d_up_s_ptrs = DeviceBuf::from_ptrs(dev, &us_ptrs)?;
             let d_down_p_ptrs = DeviceBuf::from_ptrs(dev, &dp_ptrs)?;
             let d_down_s_ptrs = DeviceBuf::from_ptrs(dev, &ds_ptrs)?;
+            let d_expert_hist = DeviceBuf::alloc_zeroed(dev, tc.n_routed_experts * 4)?;
 
             MlpWeights::Moe(MoeWeights {
                 router_weight,
@@ -387,6 +390,7 @@ impl LayerWeights {
                 d_up_s_ptrs,
                 d_down_p_ptrs,
                 d_down_s_ptrs,
+                d_expert_hist,
                 single_expert_bytes,
             })
         };
@@ -1020,12 +1024,13 @@ pub fn run_moe_forward_ov(
 
     check(unsafe { glm5_kernels::glm5_linear_bf16_to_f32(cublas.raw, x.as_ptr(), moe.router_weight.as_ptr(), sc.router_logits.as_f32_mut_ptr(), s_i, e_i, d_i) }, "moe_router_logits")?;
     check(unsafe {
-        glm5_kernels::glm5_moe_router_topk(
+        glm5_kernels::glm5_moe_router_topk_hist(
             sc.router_logits.as_f32_ptr(), moe.router_bias.as_f32_ptr(),
             sc.moe_topk_idx.as_i32_mut_ptr(), sc.moe_topk_w.as_f32_mut_ptr(),
+            moe.d_expert_hist.as_mut_ptr() as *mut u32,
             s_i, e_i, k_i, if tc.norm_topk_prob { 1 } else { 0 }, tc.routed_scaling_factor,
         )
-    }, "moe_router_topk")?;
+    }, "moe_router_topk_hist")?;
 
     // MARLIN-REPACKED NATIVE sm_80 TENSOR CORE (mma.sync.m16n8k16) W4A16 MoE (~1.25 TB/s!)
     // Deduplicates experts on GPU, fuses gate+up+SwiGLU, 100% static grid -> CUDA Graph compatible!

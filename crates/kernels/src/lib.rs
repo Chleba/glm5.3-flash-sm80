@@ -278,6 +278,11 @@ extern "C" {
         s: i32, e: i32, k: i32, norm_topk_prob: i32, scaling_factor: f32,
     ) -> i32;
 
+    pub fn glm5_moe_router_topk_hist(
+        router_logits_f32: *const f32, bias_f32: *const f32, topk_idx_out: *mut i32, topk_weights_out: *mut f32,
+        expert_hist_u32: *mut u32, s: i32, e: i32, k: i32, norm_topk_prob: i32, scaling_factor: f32,
+    ) -> i32;
+
     pub fn glm5_argmax_batch_f32_dev(logits_f32: *const f32, s: i32, v: i32, d_out_ids: *mut i32) -> i32;
     pub fn glm5_argmax_batch_f32(
         logits_f32: *const f32, s: i32, v: i32, d_scratch_ids: *mut i32, out_ids_host: *mut i32,
