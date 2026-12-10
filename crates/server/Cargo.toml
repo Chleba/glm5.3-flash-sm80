@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+infer-kit = { path = "../infer-kit" }
 glm5-engine = { path = "../engine" }
 glm5-kernels = { path = "../kernels" }
 glm5-profiler = { path = "../profiler" }

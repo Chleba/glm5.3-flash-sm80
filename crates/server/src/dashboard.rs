@@ -5,6 +5,8 @@
 //! client has actively polled within the last 5 seconds, and `nvidia-smi` runs on a 1.5s background timer.
 
 use glm5_engine::pipeline::{now_epoch_ms, LayerMeta, PipelineEngine, StageStaticMeta};
+use infer_kit::orchestrator::{OrchestrationSnapshot, OrchestrationTracker};
+use infer_kit::sandbox::{detect_sandbox_status, SandboxMode, SandboxStatus};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::process::Command;
@@ -130,6 +132,8 @@ pub struct TelemetryPayload {
     pub gpus: Vec<GpuHwInfo>,
     pub history: Vec<HistoryPoint>,
     pub experts: ExpertMatrixSnapshot,
+    pub orchestration: OrchestrationSnapshot,
+    pub sandbox: SandboxStatus,
 }
 
 struct SamplerState {
@@ -146,8 +150,10 @@ pub struct DashboardHub {
     pipeline: Arc<PipelineEngine>,
     served_model_name: String,
     max_seq_len: usize,
+    sandbox_mode: SandboxMode,
     gpu_hw: Arc<Mutex<Vec<GpuHwInfo>>>,
     sampler: Arc<Mutex<SamplerState>>,
+    orchestrator: Arc<OrchestrationTracker>,
     last_viewer_ms: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
 }
@@ -157,6 +163,7 @@ impl DashboardHub {
         pipeline: Arc<PipelineEngine>,
         served_model_name: String,
         max_seq_len: usize,
+        sandbox_mode: SandboxMode,
     ) -> Arc<Self> {
         let n_experts = pipeline.tc.n_routed_experts.max(1);
         let first_moe_layer = pipeline
@@ -278,11 +285,17 @@ impl DashboardHub {
             pipeline,
             served_model_name,
             max_seq_len,
+            sandbox_mode,
             gpu_hw,
             sampler,
+            orchestrator: OrchestrationTracker::new(),
             last_viewer_ms,
             stop_flag,
         })
+    }
+
+    pub fn orchestrator(&self) -> &Arc<OrchestrationTracker> {
+        &self.orchestrator
     }
 
     pub fn snapshot(&self) -> TelemetryPayload {
@@ -444,11 +457,14 @@ impl DashboardHub {
             gpus,
             history,
             experts,
+            orchestration: self.orchestrator.snapshot(now_ms),
+            sandbox: detect_sandbox_status(self.sandbox_mode),
         }
     }
 
     pub fn reset(&self) -> Result<(), String> {
         self.pipeline.reset_telemetry()?;
+        self.orchestrator.reset();
         let mut g = self.sampler.lock().unwrap();
         g.peak_decode_tps = 0.0;
         g.history.clear();
@@ -852,6 +868,164 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   .slot-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; }
   .legend { display: flex; align-items: center; gap: 12px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
   .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-right: 4px; vertical-align: middle; }
+
+  /* Live Intelligence & Reasoning Orchestrator */
+  .orch-mode-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px;
+  }
+  @media (max-width: 980px) { .orch-mode-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .mode-tile {
+    cursor: pointer; text-align: left;
+    padding: 10px 12px; border-radius: 12px;
+    background: rgba(11, 16, 30, 0.72); border: 1px solid rgba(148,163,184,0.14);
+    transition: all 0.18s ease; display: flex; flex-direction: column; gap: 4px;
+  }
+  .mode-tile:hover { border-color: rgba(34,211,238,0.45); background: rgba(18, 27, 48, 0.85); }
+  .mode-tile.selected { border-color: rgba(167,139,250,0.65); box-shadow: 0 0 18px rgba(167,139,250,0.16); }
+  .mode-tile-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .mode-count { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .mode-meta { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  .mbadge {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 10px; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase;
+    padding: 2px 8px; border-radius: 999px; border: 1px solid transparent;
+  }
+  .mbadge.STANDARD { background: rgba(59,130,246,0.16); color: #93c5fd; border-color: rgba(59,130,246,0.35); }
+  .mbadge.THINK { background: rgba(34,211,238,0.15); color: var(--cyan); border-color: rgba(34,211,238,0.38); }
+  .mbadge.PRO { background: rgba(167,139,250,0.18); color: #ddd6fe; border-color: rgba(167,139,250,0.45); }
+  .mbadge.VERIFY { background: rgba(16,185,129,0.17); color: #6ee7b7; border-color: rgba(16,185,129,0.45); }
+
+  .blueprint-box {
+    margin-bottom: 14px; padding: 12px 14px; border-radius: 12px;
+    background: rgba(9, 14, 28, 0.88); border: 1px dashed rgba(167,139,250,0.36);
+    display: none; flex-direction: column; gap: 8px;
+  }
+  .blueprint-box.open { display: flex; }
+  .bp-flow { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 11.5px; }
+  .bp-node {
+    padding: 4px 9px; border-radius: 8px; background: rgba(30,41,59,0.75);
+    border: 1px solid rgba(148,163,184,0.22); color: #e2e8f0; font-weight: 600;
+  }
+  .bp-arrow { color: var(--muted); font-weight: 700; }
+  .bp-desc { font-size: 12px; color: #cbd5e1; line-height: 1.45; }
+
+  .orch-body { display: grid; grid-template-columns: 1.68fr 1fr; gap: 14px; align-items: start; }
+  @media (max-width: 1120px) { .orch-body { grid-template-columns: 1fr; } }
+
+  .run-stage-card {
+    background: rgba(10, 15, 29, 0.82); border: 1px solid rgba(148,163,184,0.15);
+    border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .run-stage-card.is-running {
+    border-color: rgba(34,211,238,0.5);
+    box-shadow: 0 0 26px rgba(34,211,238,0.11), inset 0 0 18px rgba(34,211,238,0.04);
+  }
+  .run-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+  .run-title-grp { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; font-size: 12.5px; }
+  .run-meta-grp { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .run-prompt {
+    font-size: 12px; color: #cbd5e1; background: rgba(15, 23, 42, 0.7);
+    border: 1px solid rgba(148,163,184,0.12); border-radius: 9px; padding: 7px 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .phase-banner {
+    display: flex; align-items: center; gap: 9px; padding: 8px 11px; border-radius: 10px;
+    font-size: 12.5px; font-weight: 600;
+    background: rgba(34,211,238,0.09); border: 1px solid rgba(34,211,238,0.28); color: #cffafe;
+  }
+  .phase-banner.done {
+    background: rgba(16,185,129,0.10); border-color: rgba(16,185,129,0.32); color: #d1fae5;
+  }
+  .phase-banner.error {
+    background: rgba(244,63,94,0.11); border-color: rgba(244,63,94,0.35); color: #ffe4e6;
+  }
+  .phase-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--cyan); box-shadow: 0 0 10px var(--cyan); }
+  .phase-dot.pulse { animation: pulseDot 0.85s infinite; }
+  .phase-dot.done { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
+  .phase-dot.error { background: var(--rose); box-shadow: 0 0 8px var(--rose); }
+
+  /* Horizontal Stage Flow */
+  .stage-flow { display: flex; align-items: stretch; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
+  .stage-step {
+    flex: 1 1 115px; min-width: 112px; padding: 8px 9px; border-radius: 10px;
+    background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(148,163,184,0.15);
+    display: flex; flex-direction: column; gap: 3px; position: relative;
+    transition: border-color 0.2s ease, background 0.2s ease;
+  }
+  .stage-step.active {
+    border-color: rgba(34,211,238,0.8); background: rgba(34,211,238,0.12);
+    box-shadow: 0 0 16px rgba(34,211,238,0.18);
+  }
+  .stage-step.done { border-color: rgba(59,130,246,0.42); background: rgba(30,58,138,0.18); }
+  .stage-step.pass { border-color: rgba(16,185,129,0.58); background: rgba(16,185,129,0.12); }
+  .stage-step.warn { border-color: rgba(245,158,11,0.55); background: rgba(245,158,11,0.11); }
+  .stage-step.fail { border-color: rgba(244,63,94,0.55); background: rgba(244,63,94,0.11); }
+  .stage-step.skipped { opacity: 0.52; border-style: dashed; }
+  .stage-top { display: flex; align-items: center; justify-content: space-between; gap: 4px; font-size: 11px; font-weight: 700; }
+  .stage-det { font-size: 10.5px; color: var(--muted); line-height: 1.3; font-variant-numeric: tabular-nums; }
+  .stage-ms { font-size: 10px; color: #94a3b8; font-family: ui-monospace, monospace; }
+  .stage-conn { display: flex; align-items: center; color: rgba(148,163,184,0.45); font-size: 12px; font-weight: 700; flex-shrink: 0; }
+
+  /* Parallel Paths Comparison Grid */
+  .paths-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  @media (max-width: 720px) { .paths-grid { grid-template-columns: 1fr; } }
+  .path-card {
+    padding: 10px 12px; border-radius: 11px;
+    background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(148,163,184,0.16);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .path-card.running { border-color: rgba(34,211,238,0.62); box-shadow: 0 0 18px rgba(34,211,238,0.13); }
+  .path-card.winner { border-color: rgba(16,185,129,0.72); background: rgba(16,185,129,0.08); box-shadow: 0 0 18px rgba(16,185,129,0.12); }
+  .path-card.failed { border-color: rgba(244,63,94,0.48); background: rgba(244,63,94,0.06); }
+  .path-card.eliminated { opacity: 0.68; }
+  .path-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; font-weight: 700; }
+  .path-pills { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .pstat {
+    font-size: 9.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.05em;
+    padding: 2px 7px; border-radius: 999px; background: rgba(100,116,139,0.25); color: #cbd5e1;
+  }
+  .pstat.running { background: rgba(34,211,238,0.2); color: var(--cyan); }
+  .pstat.winner { background: rgba(16,185,129,0.22); color: #6ee7b7; }
+  .pstat.failed { background: rgba(244,63,94,0.22); color: #fda4af; }
+  .pstat.done { background: rgba(59,130,246,0.2); color: #93c5fd; }
+  .pstat.score-pos { background: rgba(16,185,129,0.18); color: #6ee7b7; }
+  .pstat.score-neg { background: rgba(244,63,94,0.2); color: #fda4af; }
+  .path-note { font-size: 11px; color: #cbd5e1; line-height: 1.35; }
+
+  /* Right Sidebar: Recent Runs + Live Event Feed */
+  .orch-side { display: flex; flex-direction: column; gap: 12px; }
+  .side-box {
+    background: rgba(10, 15, 29, 0.78); border: 1px solid rgba(148,163,184,0.14);
+    border-radius: 12px; padding: 11px 12px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .side-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+  .run-list { display: flex; flex-direction: column; gap: 6px; max-height: 195px; overflow-y: auto; }
+  .run-row {
+    cursor: pointer; padding: 7px 9px; border-radius: 9px;
+    background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(148,163,184,0.12);
+    display: flex; flex-direction: column; gap: 3px; transition: border-color 0.15s ease;
+  }
+  .run-row:hover { border-color: rgba(34,211,238,0.45); }
+  .run-row.selected { border-color: var(--cyan); background: rgba(34,211,238,0.09); }
+  .run-row-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .run-row-sub { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .ev-feed { display: flex; flex-direction: column; gap: 5px; max-height: 200px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+  .ev-row { display: grid; grid-template-columns: 44px 48px 1fr; gap: 6px; align-items: baseline; line-height: 1.35; padding: 3px 4px; border-radius: 6px; background: rgba(15,23,42,0.45); }
+  .ev-time { color: #64748b; font-size: 10px; text-align: right; }
+  .ev-tag { font-size: 9.5px; font-weight: 800; text-align: center; padding: 1px 4px; border-radius: 4px; text-transform: uppercase; }
+  .ev-tag.clone { background: rgba(167,139,250,0.2); color: #ddd6fe; }
+  .ev-tag.parallel { background: rgba(34,211,238,0.2); color: var(--cyan); }
+  .ev-tag.consensus, .ev-tag.pass { background: rgba(16,185,129,0.2); color: #6ee7b7; }
+  .ev-tag.judge { background: rgba(59,130,246,0.22); color: #93c5fd; }
+  .ev-tag.sandbox { background: rgba(245,158,11,0.22); color: #fde68a; }
+  .ev-tag.repair { background: rgba(244,63,94,0.22); color: #fda4af; }
+  .ev-tag.warn { background: rgba(245,158,11,0.2); color: #fcd34d; }
+  .ev-tag.done { background: rgba(16,185,129,0.16); color: #a7f3d0; }
+  .ev-tag.info { background: rgba(100,116,139,0.22); color: #cbd5e1; }
+  .ev-msg { color: #dbeafe; word-break: break-word; }
 </style>
 </head>
 <body>
@@ -902,6 +1076,56 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <div class="kpi-label">Tokens Processed</div>
       <div class="kpi-val"><span id="kGenTot">0</span><span class="kpi-unit">gen</span></div>
       <div class="kpi-sub">Cached: <b id="kCachedTot">0</b> · Vision: <b id="kVisImgs">0</b> img</div>
+    </div>
+  </section>
+
+  <!-- Live Intelligence & Reasoning Orchestrator (-think / -pro / -verify / standard) -->
+  <section class="card" id="orchSection">
+    <div class="sec-head">
+      <div>
+        <div class="sec-title">
+          Live Intelligence &amp; Reasoning Orchestrator
+          <span id="orchLiveBadge" class="stage-badge">standby</span>
+        </div>
+        <div class="sec-sub">Real-time view of test-time scaling logic: GPU KV clones, parallel 2-path racing, consensus skips, anti-loop scoring, Live-KV judges &amp; sandboxed self-debug repair</div>
+      </div>
+      <div class="controls">
+        <button id="btnAutoFollow" class="btn active" onclick="toggleAutoFollow()">Auto-Follow Live</button>
+        <button id="btnBlueprints" class="btn" onclick="toggleBlueprints()">How Modes Work</button>
+      </div>
+    </div>
+
+    <!-- 4-Mode Counter Strip (click any mode to inspect its architecture blueprint) -->
+    <div class="orch-mode-grid" id="orchModeGrid"></div>
+
+    <!-- Collapsible Educational Architecture Blueprint -->
+    <div class="blueprint-box" id="blueprintBox"></div>
+
+    <!-- Active/Selected Run Visualizer + Recent Runs & Decision Stream -->
+    <div class="orch-body">
+      <div id="orchMainView" class="run-stage-card">
+        <div class="sec-sub">Waiting for requests… Send a prompt to <b>glm-5.3-flash</b>, <b>-think</b>, <b>-pro</b>, or <b>-verify</b> (or click a mode card above to inspect its logic blueprint).</div>
+      </div>
+      <div class="orch-side">
+        <div class="side-box">
+          <div class="side-title">
+            <span>Active &amp; Recent Runs</span>
+            <span id="runCountMeta">0</span>
+          </div>
+          <div class="run-list" id="orchRunList">
+            <div class="sec-sub">No runs recorded yet.</div>
+          </div>
+        </div>
+        <div class="side-box">
+          <div class="side-title">
+            <span>Live Logic Decision Feed</span>
+            <span id="evCountMeta">0 events</span>
+          </div>
+          <div class="ev-feed" id="orchEventFeed">
+            <div class="sec-sub">Decisions (KV clones, consensus fast-paths, sandbox evals, repairs) appear here in real time.</div>
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -991,6 +1215,331 @@ let lastData = null;
 // Smooth phosphor decay buffer for Live Pulse mode (42 x 288 floats in 0..1)
 let glowBuf = null;
 let hoverCell = null;
+let autoFollowLive = true;
+let selectedRunId = null;
+let showBlueprints = false;
+let selectedBlueprint = 'PRO';
+
+const MODE_BLUEPRINTS = {
+  STANDARD: {
+    name: 'glm-5.3-flash (Standard)',
+    nodes: ['Prompt + Prefix Cache', 'Single-Pass Decode (DFlash2 K=7)', 'Adaptive Think Budget + Spiral Guard', 'Stream Response'],
+    desc: 'Fastest single-pass path. Reuses Live / Ckpt[0] / Ckpt[1] KV snapshots, runs lossless DFlash2 K=7 block-diffusion speculation when greedy, and reserves answer tokens via the Adaptive Thinking-Budget Controller.'
+  },
+  THINK: {
+    name: 'glm-5.3-flash-think (Self-Verify & Refine)',
+    nodes: ['Pass 1 Greedy DFlash2', 'Tools? → Anti-Loop Score (≥20 OK / <20 Ckpt[0] Retry)', 'No Tools? → Pass 2 Live-KV Edge-Case Audit', 'Clean Merge (Zero Meta-Leak)'],
+    desc: 'For pure coding/chat, reuses Pass 1’s Live KV cache (~100ms prefill) to audit off-by-one/edge cases and merges the refined answer with Pass 1’s authentic reasoning. In agent tool loops, detects duplicate tool calls and resamples cleanly from Ckpt[0].'
+  },
+  PRO: {
+    name: 'glm-5.3-flash-pro (Parallel Differential Synthesis)',
+    nodes: ['Single Prefill', '<0.5ms GPU KV+KDA Clone', '2-Path Parallel Race (Greedy vs Diverse)', 'Smart Consensus (\\boxed{} / Code / Tools)? → Fast-Path!', 'Diverged → Anti-Loop/1-Tok Selector OR Live-KV Judge'],
+    desc: 'Prefills once, clones exact DSA+KDA+DFlash2 state in <0.5ms D2D to a sibling slot, and decodes 2 independent trajectories concurrently. Semantic consensus (exact tool calls, normalized \\boxed{} math answers, or identical fenced code blocks) skips the Judge immediately; divergent paths invoke a Live-KV cross-examining Judge or ~25ms silent 1-token selector on Ckpt[0].'
+  },
+  VERIFY: {
+    name: 'glm-5.3-flash-verify (Hardened Execution-in-the-Loop)',
+    nodes: ['Prefill + <0.5ms KV Clone', 'R1 Parallel 2-Path Code Gen', 'Kernel-Hardened Sandbox (Landlock + Seccomp + rlimit)', '100% Green? → Early Exit!', 'Else → Live-KV Self-Debug Repair (R2..N)'],
+    desc: 'Generates 2 parallel candidate solutions and runs both inside a kernel-enforced Linux sandbox (Landlock LSM filesystem/TCP allowlist + Seccomp-BPF network/syscall deny-list + rlimits + killpg). Any 100% pass exits immediately; failures feed exact compiler/WA/TLE diffs back into prefix-cached Live-KV repair rounds.'
+  }
+};
+
+function esc(s) {
+  if (s === null || s === undefined) return '';
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function fmtMs(ms) {
+  if (ms === null || ms === undefined) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(2)}s`;
+}
+
+function fmtAgo(tsMs, nowMs) {
+  const s = Math.max(0, Math.floor((nowMs - tsMs) / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  return `${Math.floor(m / 60)}h`;
+}
+
+function toggleAutoFollow() {
+  autoFollowLive = !autoFollowLive;
+  document.getElementById('btnAutoFollow').classList.toggle('active', autoFollowLive);
+  if (autoFollowLive) selectedRunId = null;
+  if (lastData) renderOrchestrator(lastData);
+}
+
+function toggleBlueprints() {
+  showBlueprints = !showBlueprints;
+  document.getElementById('btnBlueprints').classList.toggle('active', showBlueprints);
+  renderBlueprintBox();
+}
+
+function selectBlueprintMode(modeKey) {
+  if (showBlueprints && selectedBlueprint === modeKey) {
+    showBlueprints = false;
+  } else {
+    selectedBlueprint = modeKey;
+    showBlueprints = true;
+  }
+  document.getElementById('btnBlueprints').classList.toggle('active', showBlueprints);
+  renderBlueprintBox();
+  if (lastData) renderOrchModeTiles(lastData.orchestration);
+}
+
+function selectRun(runId) {
+  selectedRunId = runId;
+  autoFollowLive = false;
+  document.getElementById('btnAutoFollow').classList.remove('active');
+  if (lastData) renderOrchestrator(lastData);
+}
+
+function renderBlueprintBox() {
+  const box = document.getElementById('blueprintBox');
+  if (!box) return;
+  box.classList.toggle('open', showBlueprints);
+  if (!showBlueprints) return;
+  const bp = MODE_BLUEPRINTS[selectedBlueprint] || MODE_BLUEPRINTS.PRO;
+  const flowHtml = bp.nodes.map((n, i) =>
+    `<span class="bp-node">${esc(n)}</span>${i < bp.nodes.length - 1 ? '<span class="bp-arrow">→</span>' : ''}`
+  ).join('');
+  box.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="mbadge ${selectedBlueprint}">${selectedBlueprint}</span>
+        <b style="font-size:12.5px;">${esc(bp.name)}</b>
+      </div>
+      <span style="font-size:11px;color:var(--muted);">Zero-hot-path telemetry · click another mode card to compare</span>
+    </div>
+    <div class="bp-flow">${flowHtml}</div>
+    <div class="bp-desc">${esc(bp.desc)}</div>
+  `;
+}
+
+function renderOrchModeTiles(o) {
+  const el = document.getElementById('orchModeGrid');
+  if (!el || !o) return;
+  const st = o.stats;
+  const tiles = [
+    {
+      key: 'STANDARD',
+      label: 'glm-5.3-flash',
+      count: st.standard_reqs,
+      meta: `Single-pass DFlash2 · adaptive think cap`
+    },
+    {
+      key: 'THINK',
+      label: '-think · Self-Verify',
+      count: st.think_reqs,
+      meta: `Audits & recoveries: ${fmtNum(st.agent_recoveries)} recov`
+    },
+    {
+      key: 'PRO',
+      label: '-pro · Parallel Synth',
+      count: st.pro_reqs,
+      meta: `${fmtNum(st.kv_clones)} KV clones · ${fmtNum(st.consensus_skips)} consensus · ${fmtNum(st.judge_syntheses)} synth · ${fmtNum(st.agent_score_picks + st.agent_selector_calls)} agent`
+    },
+    {
+      key: 'VERIFY',
+      label: '-verify · Exec Sandbox',
+      count: st.verify_reqs,
+      meta: `R1 green: ${fmtNum(st.verify_pass_r1)} · Repaired: ${fmtNum(st.verify_pass_repaired)} · ${fmtNum(st.sandbox_runs)} sandboxes`
+    }
+  ];
+  el.innerHTML = tiles.map(t => `
+    <button type="button" class="mode-tile ${showBlueprints && selectedBlueprint === t.key ? 'selected' : ''}" onclick="selectBlueprintMode('${t.key}')">
+      <div class="mode-tile-top">
+        <span class="mbadge ${t.key}">${t.key}</span>
+        <span class="mode-count">${fmtNum(t.count)}</span>
+      </div>
+      <div style="font-size:12px;font-weight:600;color:var(--text);">${esc(t.label)}</div>
+      <div class="mode-meta">${esc(t.meta)}</div>
+    </button>
+  `).join('');
+}
+
+function stageIcon(status) {
+  switch (status) {
+    case 'active': return '●';
+    case 'pass': return '✓';
+    case 'done': return '✓';
+    case 'skipped': return '↷';
+    case 'warn': return '⚠';
+    case 'fail': return '✕';
+    default: return '○';
+  }
+}
+
+function renderOrchestrator(d) {
+  const o = d.orchestration;
+  if (!o) return;
+  renderOrchModeTiles(o);
+  renderBlueprintBox();
+
+  const active = o.active_runs || [];
+  const recent = o.recent_runs || [];
+  const allRuns = [...active, ...recent];
+
+  // Header live badge
+  const badge = document.getElementById('orchLiveBadge');
+  if (active.length > 0) {
+    const first = active[0];
+    badge.textContent = active.length > 1 ? `live · ${active.length} active` : `live · ${first.mode_badge}`;
+    badge.className = 'stage-badge ' + (first.mode_badge === 'VERIFY' ? 'decode' : first.mode_badge === 'PRO' ? 'dflash2' : 'prefill');
+  } else if (recent.length > 0) {
+    badge.textContent = `idle · last #${recent[0].run_id}`;
+    badge.className = 'stage-badge';
+  } else {
+    badge.textContent = 'standby';
+    badge.className = 'stage-badge';
+  }
+
+  // Pick which run to display in the main inspector
+  let curRun = null;
+  if (autoFollowLive) {
+    curRun = active[0] || recent[0] || null;
+  } else if (selectedRunId !== null) {
+    curRun = allRuns.find(r => r.run_id === selectedRunId) || active[0] || recent[0] || null;
+  } else {
+    curRun = active[0] || recent[0] || null;
+  }
+
+  // Main inspector card
+  const mainEl = document.getElementById('orchMainView');
+  if (!curRun) {
+    mainEl.className = 'run-stage-card';
+    mainEl.innerHTML = `<div class="sec-sub">Waiting for requests… Send a prompt to <b>${esc(d.model_name)}</b>, <b>-think</b>, <b>-pro</b>, or <b>-verify</b> — or click any mode card above to explore its architecture blueprint.</div>`;
+  } else {
+    const isRun = curRun.status === 'running';
+    mainEl.className = 'run-stage-card' + (isRun ? ' is-running' : '');
+    const cacheStr = curRun.prompt_tokens > 0
+      ? `${fmtNum(curRun.cached_tokens)}/${fmtNum(curRun.prompt_tokens)} cached`
+      : 'preparing';
+    const thinkStr = curRun.think_budget === 0
+      ? 'uncapped (spiral-guard)'
+      : (curRun.think_budget ? `${fmtNum(curRun.think_budget)} think cap` : 'no cap');
+    const verifyMeta = curRun.mode === 'execution-verify'
+      ? `<span class="pill on">${esc(curRun.language || 'auto')} · ${esc(curRun.tests_spec || 'checks')} · R${curRun.round}/${curRun.max_rounds}</span>`
+      : '';
+
+    const stagesHtml = (curRun.stages || []).map((st, idx) => `
+      <div class="stage-step ${esc(st.status)}">
+        <div class="stage-top">
+          <span>${stageIcon(st.status)} ${esc(st.title)}</span>
+          ${st.elapsed_ms !== null && st.elapsed_ms !== undefined ? `<span class="stage-ms">${fmtMs(st.elapsed_ms)}</span>` : ''}
+        </div>
+        <div class="stage-det">${esc(st.detail || (st.status === 'pending' ? 'Queued' : st.status))}</div>
+      </div>
+      ${idx < curRun.stages.length - 1 ? '<div class="stage-conn">→</div>' : ''}
+    `).join('');
+
+    const pathsHtml = (curRun.paths || []).map(p => {
+      const tps = p.elapsed_ms > 150 && p.tokens_generated > 0
+        ? (p.tokens_generated / (p.elapsed_ms / 1000)).toFixed(1) + ' tok/s'
+        : '';
+      const scorePill = p.score !== null && p.score !== undefined
+        ? `<span class="pstat ${p.score >= 20 ? 'score-pos' : 'score-neg'}">Score ${p.score >= 0 ? '+' : ''}${p.score}</span>`
+        : '';
+      const testPill = p.test_total !== null && p.test_total !== undefined
+        ? `<span class="pstat ${p.test_status === 'PASS' ? 'winner' : 'failed'}">${p.test_passed ?? 0}/${p.test_total} ${esc(p.test_status || '')}</span>`
+        : '';
+      const slotPill = p.slot_id !== null && p.slot_id !== undefined
+        ? `<span class="pstat">Slot ${p.slot_id}</span>`
+        : '';
+      const statusLabel = p.status === 'winner' ? '★ WINNER' : p.status.toUpperCase();
+      const budgetPct = p.think_budget && p.think_budget > 0
+        ? Math.min(100, (p.tokens_generated / (p.think_budget + 1024)) * 100)
+        : (p.tokens_generated > 0 ? Math.min(100, Math.log10(p.tokens_generated + 10) * 28) : 0);
+      return `<div class="path-card ${esc(p.status)}">
+        <div class="path-head">
+          <span>${esc(p.label)}</span>
+          <div class="path-pills">
+            ${slotPill}
+            ${scorePill}
+            ${testPill}
+            <span class="pstat ${esc(p.status)}">${esc(statusLabel)}</span>
+          </div>
+        </div>
+        <div class="hw-meta">
+          <span>${esc(p.sampling_desc)}${p.think_budget ? ' · cap ' + fmtNum(p.think_budget) : ''}</span>
+          <span><b>${fmtNum(p.tokens_generated)} tok</b> · ${fmtMs(p.elapsed_ms)}${tps ? ' · ' + tps : ''}</span>
+        </div>
+        <div class="bar-bg">
+          <div class="bar-fill" style="width:${budgetPct.toFixed(1)}%;background:${p.status === 'winner' ? 'linear-gradient(90deg,var(--emerald),var(--cyan))' : p.status === 'failed' ? 'var(--rose)' : 'linear-gradient(90deg,var(--violet),var(--cyan))'};"></div>
+        </div>
+        ${p.note ? `<div class="path-note">${esc(p.note)}</div>` : ''}
+      </div>`;
+    }).join('');
+
+    const bannerCls = isRun ? '' : (curRun.status === 'error' ? 'error' : 'done');
+    const dotCls = isRun ? 'pulse' : (curRun.status === 'error' ? 'error' : 'done');
+    const bannerTxt = isRun ? curRun.current_phase : (curRun.outcome || curRun.current_phase);
+
+    mainEl.innerHTML = `
+      <div class="run-head">
+        <div class="run-title-grp">
+          <b>#${curRun.run_id}</b>
+          <span class="mbadge ${esc(curRun.mode_badge)}">${esc(curRun.mode_badge)}</span>
+          <span style="font-weight:600;color:#dbeafe;">${esc(curRun.model)}</span>
+          <span class="pill ${curRun.has_tools ? 'amber' : 'on'}">${curRun.has_tools ? 'Agent Tools' : 'Pure Code/Chat'}</span>
+          ${verifyMeta}
+        </div>
+        <div class="run-meta-grp">
+          <span>Effort: <b>${esc(curRun.effort)}</b> (${esc(thinkStr)})</span>
+          <span>KV: <b>${cacheStr}</b></span>
+          <span>Out: <b>${fmtNum(curRun.completion_tokens)} tok</b></span>
+          <span>Time: <b>${fmtMs(curRun.elapsed_ms)}</b></span>
+        </div>
+      </div>
+      ${curRun.prompt_preview ? `<div class="run-prompt" title="${esc(curRun.prompt_preview)}">❯ ${esc(curRun.prompt_preview)}</div>` : ''}
+      <div class="phase-banner ${bannerCls}">
+        <span class="phase-dot ${dotCls}"></span>
+        <span>${esc(bannerTxt)}</span>
+      </div>
+      <div class="stage-flow">${stagesHtml}</div>
+      ${pathsHtml ? `<div class="paths-grid">${pathsHtml}</div>` : ''}
+    `;
+  }
+
+  // Recent Runs Sidebar
+  document.getElementById('runCountMeta').textContent = `${active.length} live · ${recent.length} recent`;
+  const runListEl = document.getElementById('orchRunList');
+  if (!allRuns.length) {
+    runListEl.innerHTML = '<div class="sec-sub">No runs recorded yet.</div>';
+  } else {
+    runListEl.innerHTML = allRuns.map(r => {
+      const sel = curRun && curRun.run_id === r.run_id;
+      const liveMark = r.status === 'running' ? '<span style="color:var(--cyan);font-weight:800;">● LIVE</span>' : fmtMs(r.elapsed_ms);
+      return `<div class="run-row ${sel ? 'selected' : ''}" onclick="selectRun(${r.run_id})">
+        <div class="run-row-top">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <b>#${r.run_id}</b>
+            <span class="mbadge ${esc(r.mode_badge)}">${esc(r.mode_badge)}</span>
+            ${r.has_tools ? '<span style="font-size:10px;color:var(--amber);">tools</span>' : ''}
+          </div>
+          <span style="color:var(--muted);">${liveMark} · ${fmtNum(r.completion_tokens)} tok</span>
+        </div>
+        <div class="run-row-sub">${esc(r.status === 'running' ? r.current_phase : (r.outcome || r.prompt_preview))}</div>
+      </div>`;
+    }).join('');
+  }
+
+  // Live Logic Decision Feed
+  const evs = o.events || [];
+  document.getElementById('evCountMeta').textContent = `${evs.length} events`;
+  const evEl = document.getElementById('orchEventFeed');
+  if (!evs.length) {
+    evEl.innerHTML = '<div class="sec-sub">Decisions appear here as requests execute.</div>';
+  } else {
+    evEl.innerHTML = evs.slice(0, 30).map(ev => `
+      <div class="ev-row">
+        <span class="ev-time">${fmtAgo(ev.ts_ms, d.now_ms)}</span>
+        <span class="ev-tag ${esc(ev.kind)}">${esc(ev.kind)}</span>
+        <span class="ev-msg"><b style="color:var(--muted);">#${ev.run_id}</b> ${esc(ev.message)}</span>
+      </div>
+    `).join('');
+  }
+}
 
 function fmtNum(n) {
   if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
@@ -1022,6 +1571,9 @@ async function resetTelemetry() {
   try {
     await fetch('/api/telemetry/reset', { method: 'POST' });
     glowBuf = null;
+    selectedRunId = null;
+    autoFollowLive = true;
+    document.getElementById('btnAutoFollow').classList.add('active');
     await poll();
   } catch (e) {}
 }
@@ -1324,10 +1876,18 @@ function updateUI(d) {
   document.getElementById('subTitle').textContent =
     `${d.model_name} · ${d.num_slots} slots × ${fmtNum(d.max_seq_len)} ctx (${fmtNum(d.total_kv_tokens)} KV) · Uptime ${fmtUptime(d.uptime_s)}`;
 
+  const sb = d.sandbox;
+  const sbPill = sb
+    ? (sb.enabled
+        ? `<span class="pill on" title="Kernel-enforced sandbox isolation for -verify">Sandbox: ${esc(sb.label)}</span>`
+        : `<span class="pill amber" title="Code execution sandbox disabled (--sandbox off)">Sandbox: Disabled</span>`)
+    : '';
   document.getElementById('featurePills').innerHTML = [
     `<span class="pill on">Tool Calling</span>`,
     `<span class="pill on">Prefix Cache</span>`,
-    `<span class="pill violet">Deep Think / Pro</span>`,
+    `<span class="pill on">-think Self-Verify</span>`,
+    `<span class="pill violet">-pro Parallel Synth</span>`,
+    sbPill,
     d.dflash2_enabled ? `<span class="pill violet">DFlash2 K=7</span>` : '',
     d.vision_enabled ? `<span class="pill amber">Vision ViT</span>` : '',
   ].join('');
@@ -1378,6 +1938,7 @@ function updateUI(d) {
         : `Total max hits/expert: ${fmtNum(ex.total_max)} · Idle`;
   }
 
+  renderOrchestrator(d);
   renderPipeline(d);
   renderTopExperts(d);
   renderSlots(d);

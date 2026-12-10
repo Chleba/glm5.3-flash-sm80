@@ -1,0 +1,11 @@
+[package]
+name = "infer-kit"
+version.workspace = true
+edition.workspace = true
+description = "Reusable, model-agnostic and hardware-agnostic Test-Time Compute, Hardened Linux Sandbox, and Live Orchestration Kit for custom LLM inference engines"
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }

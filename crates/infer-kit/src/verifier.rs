@@ -1,28 +1,14 @@
-//! Native Execution-in-the-Loop Code Verifier & Self-Debug Engine (`glm-5.3-flash-verify` & `/v1/code/verify`):
-//! 1. Prefills the prompt ONCE + clones exact KV/KDA state in `<0.5ms` to run 2 parallel candidates.
-//! 2. Extracts Python/Rust code and executes it inside a strictly resource-limited `/tmp` sandbox
-//!    (`timeout` + `prlimit` memory/CPU/fsize caps + cleared environment + RAII temp-dir cleanup).
-//! 3. Supports explicit `test_cases` (stdin/stdout with exact + 1e-6 float tolerance), explicit
-//!    `test_code` (Python asserts / Rust `#[test]`), OR automatic extraction of public Sample I/O
-//!    cases embedded in coding problem statements.
-//! 4. If a candidate passes 100%, returns immediately with zero extra LLM turns.
-//!    Otherwise feeds the exact compiler error / failing test diff / TLE back into a Live-KV
-//!    prefix-cached self-debug repair round (up to `max_rounds`), returning the highest-scoring
-//!    verified solution with clean, uncontaminated reasoning.
+//! Generic Execution-in-the-Loop Code Verifier & Self-Debug Engine (`-verify` & `/v1/code/verify`),
+//! powered by `infer_kit::sandbox` (Landlock LSM + Seccomp-BPF + rlimits + killpg) and
+//! parameterized over `infer_kit::InferenceBackend`.
 
-use crate::deep_think::{compute_think_budget, DeepResult};
-use glm5_engine::chat::{
-    format_chat_prompt_full, normalize_reasoning_effort, split_reasoning, ChatMessage, Glm5Tokenizer,
-};
-use glm5_engine::model::SamplingParams;
-use glm5_engine::pipeline::{PipelineEngine, SlotLease};
-use glm5_engine::vision::PreparedImage;
+use crate::backend::{BackendMessage, DeepResult, GenParams, InferenceBackend};
+use crate::budget::compute_think_budget;
+use crate::orchestrator::{extract_prompt_preview, OrchestrationTracker, RunGuard};
+use crate::sandbox::{run_sandboxed, SandboxMode, SandboxRunConfig, TempDirGuard};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -78,7 +64,6 @@ pub struct VerifyEval {
 }
 
 impl VerifyEval {
-    /// Composite ranking score: prioritizes 100% pass > passed test count > compiled > non-empty code.
     pub fn rank_score(&self) -> i64 {
         let mut s = 0i64;
         if !self.code.trim().is_empty() {
@@ -102,6 +87,7 @@ pub struct CodeVerifySpec {
     pub test_code: Option<String>,
     pub max_rounds: usize,
     pub timeout_s: f64,
+    pub sandbox_mode: SandboxMode,
 }
 
 impl Default for CodeVerifySpec {
@@ -112,6 +98,7 @@ impl Default for CodeVerifySpec {
             test_code: None,
             max_rounds: 3,
             timeout_s: 3.0,
+            sandbox_mode: SandboxMode::Auto,
         }
     }
 }
@@ -120,29 +107,6 @@ pub struct VerifiedSolveResult {
     pub deep: DeepResult,
     pub eval: VerifyEval,
     pub rounds_used: usize,
-}
-
-/// RAII temporary sandbox directory (always cleaned up on drop).
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Result<Self, String> {
-        let dir = std::env::temp_dir().join(format!("{}_{}", prefix, uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).map_err(|e| format!("create sandbox dir {}: {}", dir.display(), e))?;
-        Ok(Self { path: dir })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
 }
 
 fn find_rustc() -> String {
@@ -166,7 +130,11 @@ fn find_rustc() -> String {
 }
 
 fn safe_path_env() -> String {
-    let mut parts = vec!["/usr/local/bin".to_string(), "/usr/bin".to_string(), "/bin".to_string()];
+    let mut parts = vec![
+        "/usr/local/bin".to_string(),
+        "/usr/bin".to_string(),
+        "/bin".to_string(),
+    ];
     if let Ok(home) = std::env::var("HOME") {
         let cb = format!("{}/.cargo/bin", home);
         if Path::new(&cb).is_dir() {
@@ -174,95 +142,6 @@ fn safe_path_env() -> String {
         }
     }
     parts.join(":")
-}
-
-struct CmdRun {
-    exit_code: Option<i32>,
-    timed_out: bool,
-    stdout: String,
-    stderr: String,
-    elapsed_ms: u64,
-}
-
-/// Run an untrusted command inside a strictly bounded sandbox using `timeout` + `prlimit`.
-fn run_sandboxed(
-    workdir: &Path,
-    program: &str,
-    args: &[&str],
-    stdin_data: Option<&str>,
-    timeout_s: f64,
-    mem_limit_bytes: u64,
-    extra_env: &[(&str, String)],
-) -> Result<CmdRun, String> {
-    let t0 = Instant::now();
-    let timeout_str = format!("{:.2}s", timeout_s.clamp(0.5, 30.0));
-    let cpu_sec = (timeout_s.ceil() as u64).clamp(1, 30) + 1;
-    let as_arg = format!("--as={}", mem_limit_bytes);
-    let cpu_arg = format!("--cpu={}", cpu_sec);
-    let fsize_arg = "--fsize=33554432"; // 32 MiB max file write
-
-    let has_timeout = Path::new("/usr/bin/timeout").is_file();
-    let has_prlimit = Path::new("/usr/bin/prlimit").is_file();
-
-    let mut cmd = if has_timeout && has_prlimit {
-        let mut c = Command::new("/usr/bin/timeout");
-        c.args(["--kill-after=0.5s", &timeout_str, "/usr/bin/prlimit", &as_arg, &cpu_arg, fsize_arg, "--", program]);
-        c.args(args);
-        c
-    } else if has_timeout {
-        let mut c = Command::new("/usr/bin/timeout");
-        c.args(["--kill-after=0.5s", &timeout_str, program]);
-        c.args(args);
-        c
-    } else {
-        let mut c = Command::new(program);
-        c.args(args);
-        c
-    };
-
-    cmd.current_dir(workdir)
-        .env_clear()
-        .env("PATH", safe_path_env())
-        .env("HOME", workdir)
-        .env("TMPDIR", workdir)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("PYTHONHASHSEED", "0");
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    cmd.stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|e| format!("spawn {}: {}", program, e))?;
-    if let Some(input) = stdin_data {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(input.as_bytes());
-        }
-    }
-    let output = child.wait_with_output().map_err(|e| format!("wait {}: {}", program, e))?;
-    let elapsed_ms = t0.elapsed().as_millis() as u64;
-    let code = output.status.code();
-    let timed_out = code == Some(124) || code == Some(137);
-    let stdout = truncate_bytes_utf8(&output.stdout, 16_384);
-    let stderr = truncate_bytes_utf8(&output.stderr, 8_192);
-    Ok(CmdRun {
-        exit_code: code,
-        timed_out,
-        stdout,
-        stderr,
-        elapsed_ms,
-    })
-}
-
-fn truncate_bytes_utf8(bytes: &[u8], max_bytes: usize) -> String {
-    if bytes.len() <= max_bytes {
-        String::from_utf8_lossy(bytes).into_owned()
-    } else {
-        let mut s = String::from_utf8_lossy(&bytes[..max_bytes]).into_owned();
-        s.push_str("\n...[truncated]...");
-        s
-    }
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -287,7 +166,6 @@ pub fn outputs_match(actual: &str, expected: &str) -> bool {
     if a == e {
         return true;
     }
-    // Token-by-token comparison allowing 1e-6 relative/absolute tolerance on numeric tokens
     let ta: Vec<&str> = a.split_whitespace().collect();
     let te: Vec<&str> = e.split_whitespace().collect();
     if ta.len() != te.len() || ta.is_empty() {
@@ -299,8 +177,12 @@ pub fn outputs_match(actual: &str, expected: &str) -> bool {
         }
         match (x.parse::<f64>(), y.parse::<f64>()) {
             (Ok(fx), Ok(fy)) if fx.is_finite() && fy.is_finite() => {
-                // Only apply float tolerance when at least one token looks like a float (contains '.' or 'e'/'E')
-                let is_float_tok = x.contains('.') || y.contains('.') || x.contains('e') || x.contains('E') || y.contains('e') || y.contains('E');
+                let is_float_tok = x.contains('.')
+                    || y.contains('.')
+                    || x.contains('e')
+                    || x.contains('E')
+                    || y.contains('e')
+                    || y.contains('E');
                 if !is_float_tok {
                     return false;
                 }
@@ -315,7 +197,6 @@ pub fn outputs_match(actual: &str, expected: &str) -> bool {
     true
 }
 
-/// Extract all fenced code blocks `(lang_tag, body)` from a markdown response.
 fn extract_fenced_blocks(text: &str) -> Vec<(String, String)> {
     let mut blocks = Vec::new();
     let mut lines = text.lines();
@@ -339,20 +220,17 @@ fn extract_fenced_blocks(text: &str) -> Vec<(String, String)> {
     blocks
 }
 
-/// Infer programming language and extract the complete solution code from a model response.
 pub fn extract_code_and_lang(response: &str, hint: Option<CodeLang>) -> (CodeLang, String) {
     let blocks = extract_fenced_blocks(response);
     let is_py_tag = |t: &str| matches!(t, "python" | "python3" | "py");
     let is_rs_tag = |t: &str| matches!(t, "rust" | "rs");
 
     if let Some(pref) = hint {
-        // Prefer the last matching fenced block of the requested language
         for (tag, body) in blocks.iter().rev() {
             if (pref == CodeLang::Python && is_py_tag(tag)) || (pref == CodeLang::Rust && is_rs_tag(tag)) {
                 return (pref, body.clone());
             }
         }
-        // Otherwise pick the longest bare fenced block
         if let Some((_, body)) = blocks
             .iter()
             .filter(|(t, _)| t.is_empty())
@@ -366,7 +244,6 @@ pub fn extract_code_and_lang(response: &str, hint: Option<CodeLang>) -> (CodeLan
         return (pref, response.trim().to_string());
     }
 
-    // Auto-detect language from fenced tags first (prefer last substantial python/rust block)
     for (tag, body) in blocks.iter().rev() {
         if is_py_tag(tag) {
             return (CodeLang::Python, body.clone());
@@ -420,8 +297,6 @@ fn infer_lang_from_prompt(prompt: &str) -> Option<CodeLang> {
     }
 }
 
-/// Automatically extract public stdin/stdout Sample Input/Output test cases from competitive coding prompts
-/// (AtCoder `Sample Input N` / `Sample Output N`, Codeforces `Input` / `Output` blocks).
 pub fn extract_sample_io_from_prompt(prompt: &str) -> Vec<IoTestCase> {
     let cleaned = prompt.replace("\r\n", "\n");
     let lines: Vec<&str> = cleaned.lines().collect();
@@ -462,7 +337,6 @@ pub fn extract_sample_io_from_prompt(prompt: &str) -> Vec<IoTestCase> {
             || lc == "output"
     };
 
-    // Read block starting right after header line `start_idx`
     let read_block = |start_idx: usize| -> (String, usize) {
         let mut i = start_idx;
         while i < lines.len() && lines[i].trim().is_empty() {
@@ -471,7 +345,6 @@ pub fn extract_sample_io_from_prompt(prompt: &str) -> Vec<IoTestCase> {
         if i >= lines.len() {
             return (String::new(), i);
         }
-        // Fenced code block right after header
         if lines[i].trim_start().starts_with("```") {
             i += 1;
             let mut body = String::new();
@@ -485,7 +358,6 @@ pub fn extract_sample_io_from_prompt(prompt: &str) -> Vec<IoTestCase> {
             }
             return (body, i);
         }
-        // Plain text block: read non-empty lines until blank line or next section header
         let mut body = String::new();
         while i < lines.len() {
             let l = lines[i];
@@ -501,19 +373,16 @@ pub fn extract_sample_io_from_prompt(prompt: &str) -> Vec<IoTestCase> {
 
     let mut i = 0usize;
     while i < lines.len() {
-        // Avoid matching the prose "Input" section describing input format (usually contains "is given from Standard Input" or "The first line contains")
         if is_header(lines[i], "in") {
             let header_lc = lines[i].trim().trim_start_matches('#').trim().to_ascii_lowercase();
             let is_strict_sample = header_lc.starts_with("sample input") || header_lc.starts_with("example input");
             let (in_body, mut next_i) = read_block(i + 1);
-            // Filter out prose descriptions under generic "Input" headings
             let looks_like_prose = !is_strict_sample
                 && (in_body.contains("Standard Input")
                     || in_body.contains("first line")
                     || in_body.contains("following format")
                     || in_body.len() > 2000);
             if !in_body.trim().is_empty() && !looks_like_prose {
-                // Advance to matching Output header (within next 6 lines)
                 let search_end = (next_i + 8).min(lines.len());
                 let mut found_out = None;
                 for j in next_i..search_end {
@@ -541,12 +410,11 @@ pub fn extract_sample_io_from_prompt(prompt: &str) -> Vec<IoTestCase> {
             i += 1;
         }
     }
-    // Cap to at most 8 public sample cases so verification stays blazing fast (<2s)
     cases.truncate(8);
     cases
 }
 
-/// Evaluate a candidate's extracted code in a resource-limited sandbox.
+/// Evaluate a candidate's extracted code in our kernel-hardened Landlock+Seccomp+rlimit sandbox.
 pub fn evaluate_candidate(lang: CodeLang, code: &str, spec: &CodeVerifySpec) -> VerifyEval {
     let trimmed = code.trim();
     if trimmed.is_empty() {
@@ -568,7 +436,7 @@ pub fn evaluate_candidate(lang: CodeLang, code: &str, spec: &CodeVerifySpec) -> 
         };
     }
 
-    let tmp = match TempDirGuard::new("glm53f_vfy") {
+    let tmp = match TempDirGuard::new("infer_kit_vfy") {
         Ok(g) => g,
         Err(e) => {
             return VerifyEval {
@@ -605,9 +473,23 @@ fn eval_python(dir: &Path, code: &str, spec: &CodeVerifySpec) -> VerifyEval {
         };
     }
 
-    // 1. Syntax check (`python3 -m py_compile solution.py`)
-    let py_mem: u64 = 1024 * 1024 * 1024; // 1 GiB virtual address limit
-    let comp = run_sandboxed(dir, "python3", &["-m", "py_compile", "solution.py"], None, 5.0, py_mem, &[]);
+    let py_mem: u64 = 1024 * 1024 * 1024; // 1 GiB virtual address cap
+    let safe_path = "/usr/local/bin:/usr/bin:/bin".to_string();
+
+    // 1. Syntax check (`python3 -I -m py_compile solution.py`)
+    let comp = run_sandboxed(&SandboxRunConfig {
+        mode: spec.sandbox_mode,
+        workdir: dir,
+        program: "python3",
+        args: &["-I", "-m", "py_compile", "solution.py"],
+        stdin_data: None,
+        timeout_s: 5.0,
+        mem_limit_bytes: py_mem,
+        max_open_files: 64,
+        extra_ro_dirs: &[],
+        extra_env: &[],
+        safe_path: safe_path.clone(),
+    });
     match comp {
         Ok(r) if r.exit_code == Some(0) => {}
         Ok(r) => {
@@ -654,7 +536,20 @@ fn eval_python(dir: &Path, code: &str, spec: &CodeVerifySpec) -> VerifyEval {
     if !spec.io_cases.is_empty() {
         for (idx, tc) in spec.io_cases.iter().enumerate() {
             let name = format!("sample_{}", idx + 1);
-            match run_sandboxed(dir, "python3", &["solution.py"], Some(&tc.input), spec.timeout_s, py_mem, &[]) {
+            let res = run_sandboxed(&SandboxRunConfig {
+                mode: spec.sandbox_mode,
+                workdir: dir,
+                program: "python3",
+                args: &["-I", "solution.py"],
+                stdin_data: Some(&tc.input),
+                timeout_s: spec.timeout_s,
+                mem_limit_bytes: py_mem,
+                max_open_files: 64,
+                extra_ro_dirs: &[],
+                extra_env: &[],
+                safe_path: safe_path.clone(),
+            });
+            match res {
                 Ok(r) if r.timed_out => {
                     cases.push(CaseOutcome {
                         name,
@@ -726,7 +621,20 @@ fn eval_python(dir: &Path, code: &str, spec: &CodeVerifySpec) -> VerifyEval {
             let harness = format!("{}\n\n# --- VERIFIER TESTS ---\n{}\n", code, tcode);
             let test_path = dir.join("test_harness.py");
             let _ = fs::write(&test_path, harness);
-            match run_sandboxed(dir, "python3", &["test_harness.py"], None, spec.timeout_s.max(5.0), py_mem, &[]) {
+            let res = run_sandboxed(&SandboxRunConfig {
+                mode: spec.sandbox_mode,
+                workdir: dir,
+                program: "python3",
+                args: &["-I", "test_harness.py"],
+                stdin_data: None,
+                timeout_s: spec.timeout_s.max(5.0),
+                mem_limit_bytes: py_mem,
+                max_open_files: 64,
+                extra_ro_dirs: &[],
+                extra_env: &[],
+                safe_path: safe_path.clone(),
+            });
+            match res {
                 Ok(r) if r.timed_out => {
                     cases.push(CaseOutcome {
                         name: "test_code".to_string(),
@@ -773,11 +681,24 @@ fn eval_python(dir: &Path, code: &str, spec: &CodeVerifySpec) -> VerifyEval {
         }
     }
 
-    // 4. If no external tests were provided, syntax pass itself is verified (plus self-tests if present)
+    // 4. Fallback: self-tests if present, else syntax verified
     if cases.is_empty() {
         let has_self_asserts = code.contains("if __name__") && code.contains("assert ");
         if has_self_asserts {
-            match run_sandboxed(dir, "python3", &["solution.py"], Some(""), spec.timeout_s, py_mem, &[]) {
+            let res = run_sandboxed(&SandboxRunConfig {
+                mode: spec.sandbox_mode,
+                workdir: dir,
+                program: "python3",
+                args: &["-I", "solution.py"],
+                stdin_data: Some(""),
+                timeout_s: spec.timeout_s,
+                mem_limit_bytes: py_mem,
+                max_open_files: 64,
+                extra_ro_dirs: &[],
+                extra_env: &[],
+                safe_path,
+            });
+            match res {
                 Ok(r) if r.exit_code == Some(0) && !r.timed_out => {
                     passed = 1;
                     cases.push(CaseOutcome {
@@ -836,8 +757,8 @@ fn eval_python(dir: &Path, code: &str, spec: &CodeVerifySpec) -> VerifyEval {
 
 fn eval_rust(dir: &Path, code: &str, spec: &CodeVerifySpec) -> VerifyEval {
     let rustc = find_rustc();
-    let compile_mem: u64 = 4u64 * 1024 * 1024 * 1024; // 4 GiB for rustc
-    let run_mem: u64 = 1024 * 1024 * 1024; // 1 GiB for compiled binary
+    let compile_mem: u64 = 4u64 * 1024 * 1024 * 1024;
+    let run_mem: u64 = 1024 * 1024 * 1024;
 
     let has_test_code = spec.test_code.as_ref().map(|s| !s.trim().is_empty()).unwrap_or(false);
     let run_as_test_bin = has_test_code || (spec.io_cases.is_empty() && code.contains("#[test]"));
@@ -876,19 +797,43 @@ fn eval_rust(dir: &Path, code: &str, spec: &CodeVerifySpec) -> VerifyEval {
         vec!["--edition", "2021", "-O", "main.rs", "-o", &bin_str]
     };
 
+    // Expose ONLY read-only toolchain dirs during `rustc` compilation (NEVER during execution of compiled binary!)
     let mut rustc_env: Vec<(&str, String)> = Vec::new();
+    let mut rustc_ro_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(rh) = std::env::var("RUSTUP_HOME") {
+        rustc_ro_dirs.push(PathBuf::from(&rh));
         rustc_env.push(("RUSTUP_HOME", rh));
     } else if let Ok(home) = std::env::var("HOME") {
-        rustc_env.push(("RUSTUP_HOME", format!("{}/.rustup", home)));
+        let p = PathBuf::from(&home).join(".rustup");
+        if p.exists() {
+            rustc_ro_dirs.push(p.clone());
+        }
+        rustc_env.push(("RUSTUP_HOME", p.display().to_string()));
     }
     if let Ok(ch) = std::env::var("CARGO_HOME") {
+        rustc_ro_dirs.push(PathBuf::from(&ch));
         rustc_env.push(("CARGO_HOME", ch));
     } else if let Ok(home) = std::env::var("HOME") {
-        rustc_env.push(("CARGO_HOME", format!("{}/.cargo", home)));
+        let p = PathBuf::from(&home).join(".cargo");
+        if p.exists() {
+            rustc_ro_dirs.push(p.clone());
+        }
+        rustc_env.push(("CARGO_HOME", p.display().to_string()));
     }
 
-    let comp = run_sandboxed(dir, &rustc, &compile_args, None, 15.0, compile_mem, &rustc_env);
+    let comp = run_sandboxed(&SandboxRunConfig {
+        mode: spec.sandbox_mode,
+        workdir: dir,
+        program: &rustc,
+        args: &compile_args,
+        stdin_data: None,
+        timeout_s: 15.0,
+        mem_limit_bytes: compile_mem,
+        max_open_files: 256,
+        extra_ro_dirs: &rustc_ro_dirs,
+        extra_env: &rustc_env,
+        safe_path: safe_path_env(),
+    });
     match comp {
         Ok(r) if r.exit_code == Some(0) && !r.timed_out => {}
         Ok(r) => {
@@ -930,9 +875,23 @@ fn eval_rust(dir: &Path, code: &str, spec: &CodeVerifySpec) -> VerifyEval {
 
     let mut cases = Vec::new();
     let mut passed = 0usize;
+    let bin_safe_path = "/usr/local/bin:/usr/bin:/bin".to_string();
 
     if run_as_test_bin {
-        match run_sandboxed(dir, &bin_str, &["--nocapture"], None, spec.timeout_s.max(5.0), run_mem, &[]) {
+        let res = run_sandboxed(&SandboxRunConfig {
+            mode: spec.sandbox_mode,
+            workdir: dir,
+            program: &bin_str,
+            args: &["--nocapture"],
+            stdin_data: None,
+            timeout_s: spec.timeout_s.max(5.0),
+            mem_limit_bytes: run_mem,
+            max_open_files: 64,
+            extra_ro_dirs: &[],
+            extra_env: &[],
+            safe_path: bin_safe_path,
+        });
+        match res {
             Ok(r) if r.exit_code == Some(0) && !r.timed_out => {
                 passed = 1;
                 cases.push(CaseOutcome {
@@ -966,7 +925,20 @@ fn eval_rust(dir: &Path, code: &str, spec: &CodeVerifySpec) -> VerifyEval {
     } else if !spec.io_cases.is_empty() {
         for (idx, tc) in spec.io_cases.iter().enumerate() {
             let name = format!("sample_{}", idx + 1);
-            match run_sandboxed(dir, &bin_str, &[], Some(&tc.input), spec.timeout_s, run_mem, &[]) {
+            let res = run_sandboxed(&SandboxRunConfig {
+                mode: spec.sandbox_mode,
+                workdir: dir,
+                program: &bin_str,
+                args: &[],
+                stdin_data: Some(&tc.input),
+                timeout_s: spec.timeout_s,
+                mem_limit_bytes: run_mem,
+                max_open_files: 64,
+                extra_ro_dirs: &[],
+                extra_env: &[],
+                safe_path: bin_safe_path.clone(),
+            });
+            match res {
                 Ok(r) if r.timed_out => {
                     cases.push(CaseOutcome {
                         name,
@@ -1072,9 +1044,7 @@ fn compose_clean_raw(clean_reason: Option<&str>, visible: &str) -> String {
     s
 }
 
-/// Build an automatic `CodeVerifySpec` from chat messages when invoked via `/v1/chat/completions`
-/// with `model: "glm-5.3-flash-verify"`.
-pub fn auto_spec_from_messages(messages: &[ChatMessage]) -> CodeVerifySpec {
+pub fn auto_spec_from_messages(messages: &[BackendMessage], sandbox_mode: SandboxMode) -> CodeVerifySpec {
     let mut last_user_text = String::new();
     for m in messages.iter().rev() {
         if m.role == "user" {
@@ -1101,59 +1071,54 @@ pub fn auto_spec_from_messages(messages: &[ChatMessage]) -> CodeVerifySpec {
         test_code: None,
         max_rounds: 3,
         timeout_s: 3.0,
+        sandbox_mode,
     }
 }
 
-/// Full Execution-in-the-Loop Verify & Self-Debug Engine:
-/// - Round 1: Prefill ONCE + `<0.5ms` `CloneSlot` -> 2 parallel candidates -> sandbox-verify BOTH!
-/// - Early exit if either passes 100% of tests!
-/// - Rounds 2..=max_rounds: Feed exact failing test diff / compiler error / TLE back into a
-///   Live-KV prefix-cached repair pass on `primary_lease`, re-verify, stop as soon as 100% green!
+fn eval_short_status(ev: &VerifyEval) -> String {
+    if ev.all_passed {
+        return "PASS".to_string();
+    }
+    if !ev.compiled {
+        return "COMPILE_ERR".to_string();
+    }
+    ev.cases
+        .iter()
+        .find(|c| !c.passed)
+        .map(|c| c.status.clone())
+        .unwrap_or_else(|| "FAIL".to_string())
+}
+
+fn describe_verify_spec(spec: &CodeVerifySpec) -> String {
+    match (spec.test_code.is_some(), spec.io_cases.len()) {
+        (true, 0) => "test script".to_string(),
+        (true, n) => format!("script + {} I/O", n),
+        (false, 0) => "syntax / compile".to_string(),
+        (false, 1) => "1 sample I/O".to_string(),
+        (false, n) => format!("{} sample I/O", n),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn run_execution_verify(
-    pipeline: &Arc<PipelineEngine>,
-    tokenizer: &Arc<Glm5Tokenizer>,
-    messages: &[ChatMessage],
+pub fn run_execution_verify<B: InferenceBackend>(
+    backend: &B,
+    messages: &[BackendMessage],
     spec: &CodeVerifySpec,
     raw_effort: Option<&str>,
     think_budget_override: Option<usize>,
     max_new: usize,
+    model_name: &str,
+    tracker: Option<&Arc<OrchestrationTracker>>,
     mut on_final_tokens: impl FnMut(&[i32]) -> bool,
 ) -> Result<VerifiedSolveResult, String> {
-    pipeline.telemetry.deep_requests.fetch_add(1, Ordering::Relaxed);
+    if spec.sandbox_mode == SandboxMode::Off {
+        return Err("execution verification is disabled (--sandbox off)".to_string());
+    }
+    backend.record_deep_request();
 
     let eff_req = raw_effort.unwrap_or("high");
-    let (norm_effort, _) = normalize_reasoning_effort(Some(eff_req), true);
-    let (prompt_str, prepared_images): (String, Vec<PreparedImage>) = format_chat_prompt_full(
-        messages,
-        None,
-        None,
-        Some(eff_req),
-        true,
-        pipeline.vision_cfg.as_ref(),
-    )?;
-    let prompt_ids = tokenizer.encode(&prompt_str)?;
-    if prompt_ids.len() + max_new + 128 > pipeline.max_seq_per_slot {
-        return Err("prompt exceeds slot context length".to_string());
-    }
-
-    // 1. Prefill ONCE on primary slot + <0.5ms KV clone to extra slot for parallel Round 1
-    let mut primary_lease = pipeline.acquire_slot_for_prompt(&prompt_ids, true);
-    let pre = pipeline.prefill_only_multimodal(
-        &mut primary_lease,
-        &prompt_ids,
-        prepared_images,
-        true,
-        true,
-    )?;
-
-    let mut extra1 = pipeline.try_acquire_extra_slot();
-    if let Some(ref mut e1) = extra1 {
-        if pipeline.clone_slot_prefix(&primary_lease, e1, true).is_err() {
-            extra1 = None;
-        }
-    }
-
+    let (norm_effort, _) = backend.normalize_effort(Some(eff_req), true);
+    let max_rounds = spec.max_rounds.clamp(1, 5);
     let cand_budget = max_new.max(4096);
     let greedy_think_cap = compute_think_budget(
         cand_budget,
@@ -1167,74 +1132,167 @@ pub fn run_execution_verify(
         Some(c) => Some((c * 65 / 100).clamp(512, 8192).min(cand_budget.saturating_sub(1024))),
         None => None,
     };
-    eprintln!(
-        "[exec-verify] Round 1/{}: prefill {}/{} cached, effort={}, think_cap={:?}, tests={} io + {} script, paths={}",
-        spec.max_rounds.max(1),
-        pre.cached_tokens,
-        prompt_ids.len(),
+
+    let tests_desc = describe_verify_spec(spec);
+    let guard = RunGuard::from_opt(
+        tracker,
+        model_name,
+        "execution-verify",
+        "VERIFY",
+        false,
         norm_effort,
         greedy_think_cap,
-        spec.io_cases.len(),
-        spec.test_code.is_some() as usize,
-        1 + extra1.is_some() as usize,
+        0,
+        extract_prompt_preview(messages),
+        "Prefilling problem prompt once on primary KV slot...",
+        vec![
+            ("prefill", "Single Prefill"),
+            ("clone", "GPU KV Clone"),
+            ("r1_gen", "R1 Parallel 2-Path"),
+            ("r1_eval", "R1 Sandbox Verify"),
+        ],
+    );
+    guard.set_verify_meta(spec.lang.map(|l| l.label()), Some(tests_desc.clone()), 1, max_rounds);
+
+    let prep = backend.prepare_prompt(messages, Some(eff_req), true)?;
+    let plen = backend.prompt_len(&prep);
+    if plen + max_new + 128 > backend.max_seq_per_slot() {
+        guard.fail("prompt exceeds slot context length");
+        return Err("prompt exceeds slot context length".to_string());
+    }
+    guard.set_prompt_info(plen, 0, greedy_think_cap);
+
+    let mut primary_slot = backend.acquire_slot(&prep, true);
+    let slot0 = backend.slot_id(&primary_slot);
+    guard.update_stage("prefill", "active", format!("Slot {} · {} tok", slot0, plen), None);
+    let t_pre = Instant::now();
+    let (pre_state, pre_meta) = backend.prefill_only(&mut primary_slot, &prep, true, true)?;
+    let pre_ms = t_pre.elapsed().as_millis() as u64;
+    guard.set_prompt_info(plen, pre_meta.cached_tokens, greedy_think_cap);
+    guard.update_stage(
+        "prefill",
+        "done",
+        format!("Slot {} · {}/{} cached", slot0, pre_meta.cached_tokens, plen),
+        Some(pre_ms),
     );
 
-    let p_greedy = SamplingParams {
-        temperature: 0.0,
-        top_p: 1.0,
-        min_p: 0.0,
-        top_k: 0,
-        repetition_penalty: 1.0,
-        seed: None,
-        think_budget: greedy_think_cap,
-    };
-    let p_alt = SamplingParams {
+    guard.set_phase("Cloning GPU KV + recurrent prefix for 2-path Round 1...");
+    guard.update_stage("clone", "active", "GPU D2D prefix clone", None);
+    let t_clone = Instant::now();
+    let mut extra1 = backend.try_acquire_extra_slot();
+    let mut slot1_opt: Option<usize> = None;
+    if let Some(ref mut e1) = extra1 {
+        if backend.clone_slot_prefix(&primary_slot, e1, &prep, &pre_meta, false).is_err() {
+            extra1 = None;
+        } else {
+            slot1_opt = Some(backend.slot_id(e1));
+            guard.inc_kv_clone();
+        }
+    }
+    let clone_us = t_clone.elapsed().as_micros();
+    if let Some(s1) = slot1_opt {
+        let lbl = if clone_us < 1000 {
+            format!("Slot {} → Slot {} ({:.2}ms D2D)", slot0, s1, clone_us as f64 / 1000.0)
+        } else {
+            format!("Slot {} → Slot {} ({}ms)", slot0, s1, clone_us / 1000)
+        };
+        guard.update_stage("clone", "done", lbl.clone(), Some((clone_us / 1000) as u64));
+        guard.event("clone", format!("R1 KV clone {} ({}, up to {} rounds)", lbl, tests_desc, max_rounds));
+    } else {
+        guard.update_stage("clone", "warn", "No free sibling slot — 1-path R1", Some(0));
+    }
+
+    let p_greedy = GenParams::greedy(greedy_think_cap);
+    let p_alt = GenParams {
         temperature: 0.35,
         top_p: 0.90,
         min_p: 0.06,
         top_k: 48,
         repetition_penalty: 1.02,
-        seed: Some(0xE1EC_501F_1234_0001u64 ^ (prompt_ids.len() as u64)),
+        seed: Some(0xE1EC_501F_1234_0001u64 ^ (plen as u64)),
         think_budget: alt_think_cap,
     };
 
+    guard.set_phase(if let Some(s1) = slot1_opt {
+        format!("Round 1/{}: Decoding 2 parallel solutions on Slot {} & Slot {}...", max_rounds, slot0, s1)
+    } else {
+        format!("Round 1/{}: Decoding solution on Slot {}...", max_rounds, slot0)
+    });
+    guard.update_stage(
+        "r1_gen",
+        "active",
+        if let Some(s1) = slot1_opt {
+            format!("Slot {} & Slot {} racing", slot0, s1)
+        } else {
+            format!("Slot {} (1 path)", slot0)
+        },
+        None,
+    );
+    let ctr0 = guard.start_path(
+        "r1_p1",
+        "R1 Path 1 · Greedy Spec",
+        "primary",
+        Some(slot0),
+        "T=0.0 · Spec Decode",
+        greedy_think_cap,
+    );
+    let ctr1 = slot1_opt.map(|s1| {
+        guard.start_path(
+            "r1_p2",
+            "R1 Path 2 · Diverse Explorer",
+            "parallel",
+            Some(s1),
+            "T=0.35 · min_p=0.06 · top_k=48",
+            alt_think_cap,
+        )
+    });
+
+    let t_r1 = Instant::now();
     let (res0, res1) = std::thread::scope(|s| {
-        let pipe0 = pipeline.clone();
-        let tok0 = tokenizer.clone();
-        let pids0 = &prompt_ids;
-        let pre0 = &pre;
+        let prep_r = &prep;
+        let pre_r = &pre_state;
+        let guard_ref = &guard;
         let h0 = s.spawn(move || {
-            pipe0.telemetry.deep_candidates_run.fetch_add(1, Ordering::Relaxed);
-            let out = pipe0.decode_from_prefilled(
-                &mut primary_lease,
-                pids0,
-                pre0,
+            backend.record_deep_candidate();
+            let t0 = Instant::now();
+            let mut cb0 = |toks: &[i32]| {
+                ctr0.add(toks.len());
+                true
+            };
+            let out = backend.decode_from_prefilled(
+                &mut primary_slot,
+                prep_r,
+                pre_r,
                 cand_budget,
                 &p_greedy,
-                |t| tok0.is_eos(t),
-                |_| true,
+                &mut cb0,
             )?;
-            let raw = tok0.decode(&out.gen_ids)?;
-            Ok::<_, String>((primary_lease, out, raw))
+            let ms = t0.elapsed().as_millis() as u64;
+            let raw = backend.decode_tokens(&out.gen_ids)?;
+            guard_ref.finish_path("r1_p1", "done", out.gen_ids.len(), ms, "Queued for sandbox");
+            Ok::<_, String>((primary_slot, out, raw))
         });
 
-        let h1 = extra1.map(|mut lease1: SlotLease| {
-            let pipe1 = pipeline.clone();
-            let tok1 = tokenizer.clone();
-            let pids1 = &prompt_ids;
-            let pre1 = &pre;
+        let h1 = extra1.map(|mut slot1| {
+            let c1 = ctr1.unwrap_or_default();
             s.spawn(move || {
-                pipe1.telemetry.deep_candidates_run.fetch_add(1, Ordering::Relaxed);
-                let out = pipe1.decode_from_prefilled(
-                    &mut lease1,
-                    pids1,
-                    pre1,
+                backend.record_deep_candidate();
+                let t1 = Instant::now();
+                let mut cb1 = |toks: &[i32]| {
+                    c1.add(toks.len());
+                    true
+                };
+                let out = backend.decode_from_prefilled(
+                    &mut slot1,
+                    prep_r,
+                    pre_r,
                     cand_budget,
                     &p_alt,
-                    |t| tok1.is_eos(t),
-                    |_| true,
+                    &mut cb1,
                 )?;
-                let raw = tok1.decode(&out.gen_ids)?;
+                let ms = t1.elapsed().as_millis() as u64;
+                let raw = backend.decode_tokens(&out.gen_ids)?;
+                guard_ref.finish_path("r1_p2", "done", out.gen_ids.len(), ms, "Queued for sandbox");
                 Ok::<_, String>((out, raw))
             })
         });
@@ -1246,23 +1304,42 @@ pub fn run_execution_verify(
         };
         Ok::<_, String>((r0, r1))
     })?;
+    let r1_gen_ms = t_r1.elapsed().as_millis() as u64;
 
-    let (mut primary_lease, out0, raw0) = res0?;
+    let (mut primary_slot, out0, raw0) = res0?;
     let mut total_comp_tokens = out0.gen_ids.len();
-    let (reason0, vis0) = split_reasoning(&raw0, true);
+    let (reason0, vis0) = backend.split_reasoning(&raw0, true);
     let (lang0, code0) = extract_code_and_lang(&vis0, spec.lang);
 
     let cand1_opt = match res1 {
         Some(Ok((out1, raw1))) => {
             total_comp_tokens += out1.gen_ids.len();
-            let (r1, v1) = split_reasoning(&raw1, true);
+            let (r1, v1) = backend.split_reasoning(&raw1, true);
             let (l1, c1) = extract_code_and_lang(&v1, spec.lang);
             Some((out1, raw1, r1, v1, l1, c1))
         }
         _ => None,
     };
+    guard.update_stage(
+        "r1_gen",
+        "done",
+        if let Some((ref o1, _, _, _, _, _)) = cand1_opt {
+            format!("P1 {} tok · P2 {} tok", out0.gen_ids.len(), o1.gen_ids.len())
+        } else {
+            format!("P1 {} tok", out0.gen_ids.len())
+        },
+        Some(r1_gen_ms),
+    );
+    guard.set_verify_meta(Some(lang0.label()), None, 1, max_rounds);
 
-    // Execute sandboxed tests on BOTH candidates in parallel!
+    guard.set_phase(format!(
+        "Round 1/{}: Executing hardened {} sandbox ({}) on candidate(s)...",
+        max_rounds,
+        lang0.label(),
+        tests_desc
+    ));
+    guard.update_stage("r1_eval", "active", format!("{} · {}", lang0.label(), tests_desc), None);
+    let t_eval1 = Instant::now();
     let (eval0, eval1_opt) = std::thread::scope(|s| {
         let h0 = s.spawn(|| evaluate_candidate(lang0, &code0, spec));
         let h1 = cand1_opt.as_ref().map(|(_, _, _, _, l1, c1)| {
@@ -1274,19 +1351,50 @@ pub fn run_execution_verify(
         let e1 = h1.map(|j| j.join().unwrap());
         (e0, e1)
     });
+    let eval1_ms = t_eval1.elapsed().as_millis() as u64;
+    guard.inc_sandbox_run();
+    if eval1_opt.is_some() {
+        guard.inc_sandbox_run();
+    }
 
-    eprintln!(
-        "[exec-verify] Round 1 eval: Path1={}/{} (all={}), Path2={}",
-        eval0.passed_tests,
-        eval0.total_tests,
-        eval0.all_passed,
-        eval1_opt
-            .as_ref()
-            .map(|e| format!("{}/{} (all={})", e.passed_tests, e.total_tests, e.all_passed))
-            .unwrap_or_else(|| "none".to_string())
+    let st0 = eval_short_status(&eval0);
+    guard.update_path_eval(
+        "r1_p1",
+        if eval0.all_passed { "done" } else { "failed" },
+        None,
+        Some(eval0.passed_tests),
+        Some(eval0.total_tests),
+        Some(st0.clone()),
+        format!("{} {}/{} ({})", eval0.lang.label(), eval0.passed_tests, eval0.total_tests, st0),
     );
+    if let Some(ref e1) = eval1_opt {
+        let st1 = eval_short_status(e1);
+        guard.update_path_eval(
+            "r1_p2",
+            if e1.all_passed { "done" } else { "failed" },
+            None,
+            Some(e1.passed_tests),
+            Some(e1.total_tests),
+            Some(st1.clone()),
+            format!("{} {}/{} ({})", e1.lang.label(), e1.passed_tests, e1.total_tests, st1),
+        );
+    }
 
-    // Pick best Round 1 candidate
+    let r1_eval_summary = if let Some(ref e1) = eval1_opt {
+        format!(
+            "P1 {}/{} {} · P2 {}/{} {}",
+            eval0.passed_tests,
+            eval0.total_tests,
+            st0,
+            e1.passed_tests,
+            e1.total_tests,
+            eval_short_status(e1)
+        )
+    } else {
+        format!("P1 {}/{} {}", eval0.passed_tests, eval0.total_tests, st0)
+    };
+    guard.event("sandbox", format!("R1 Sandbox ({}, {}ms): {}", lang0.label(), eval1_ms, r1_eval_summary));
+
     let mut best_eval = eval0;
     let mut best_vis = vis0;
     let mut best_reason = reason0;
@@ -1309,14 +1417,34 @@ pub fn run_execution_verify(
 
     let mut rounds_used = 1usize;
     if best_eval.all_passed {
-        pipeline.telemetry.deep_consensus_skips.fetch_add(1, Ordering::Relaxed);
+        backend.record_deep_consensus_skip();
+        guard.inc_verify_pass_r1();
+        guard.update_stage("r1_eval", "pass", r1_eval_summary, Some(eval1_ms));
+        let win_id = if best_from_primary { "r1_p1" } else { "r1_p2" };
+        let lose_id = if best_from_primary { "r1_p2" } else { "r1_p1" };
+        guard.update_path_eval(win_id, "winner", None, None, None, None, "100% verified in Round 1 (early exit!)");
+        guard.update_path_eval(lose_id, "eliminated", None, None, None, None, "");
+        guard.event(
+            "pass",
+            format!("100% green ({}/{}) in Round 1 -> early exit (0 repair turns)", best_eval.passed_tests, best_eval.total_tests),
+        );
         let _ = on_final_tokens(&best_ids);
+        guard.complete(
+            format!(
+                "Verified {}/{} PASS in Round 1 ({})",
+                best_eval.passed_tests,
+                best_eval.total_tests,
+                if best_from_primary { "Path 1" } else { "Path 2" }
+            ),
+            total_comp_tokens,
+            pre_meta.cached_tokens,
+        );
         return Ok(VerifiedSolveResult {
             deep: DeepResult {
                 raw_text: best_raw,
                 completion_tokens: total_comp_tokens,
                 finish_reason: best_fin,
-                cached_tokens: pre.cached_tokens,
+                cached_tokens: pre_meta.cached_tokens,
                 started_think: true,
                 meta_reasoning_prefix: String::new(),
             },
@@ -1325,16 +1453,17 @@ pub fn run_execution_verify(
         });
     }
 
-    // 2. Prefix-Cached Self-Debug Repair Loop (Rounds 2..=max_rounds)
-    let max_rounds = spec.max_rounds.clamp(1, 5);
+    guard.update_stage("r1_eval", "warn", r1_eval_summary, Some(eval1_ms));
+
     let mut conv_msgs = messages.to_vec();
     let mut cur_vis = best_vis.clone();
     let mut cur_reason = best_reason.clone();
     let mut cur_eval = best_eval.clone();
     let mut first_repair_preserves_live_kv = best_from_primary;
+    let mut best_path_id = if best_from_primary { "r1_p1".to_string() } else { "r1_p2".to_string() };
 
     for round in 2..=max_rounds {
-        conv_msgs.push(ChatMessage {
+        conv_msgs.push(BackendMessage {
             role: "assistant".to_string(),
             content: serde_json::Value::String(cur_vis.clone()),
             reasoning_content: if first_repair_preserves_live_kv {
@@ -1356,7 +1485,7 @@ pub fn run_execution_verify(
             cur_eval.summary,
             cur_eval.lang.label(),
         );
-        conv_msgs.push(ChatMessage {
+        conv_msgs.push(BackendMessage {
             role: "user".to_string(),
             content: serde_json::Value::String(feedback),
             reasoning_content: None,
@@ -1365,21 +1494,15 @@ pub fn run_execution_verify(
             name: None,
         });
 
-        let (rep_prompt, rep_imgs) = format_chat_prompt_full(
-            &conv_msgs,
-            None,
-            None,
-            Some(eff_req),
-            true,
-            pipeline.vision_cfg.as_ref(),
-        )?;
-        let rep_ids = tokenizer.encode(&rep_prompt)?;
-        if rep_ids.len() + max_new + 64 > pipeline.max_seq_per_slot {
+        let rep_prep = backend.prepare_prompt(&conv_msgs, Some(eff_req), true)?;
+        if backend.prompt_len(&rep_prep) + max_new + 64 > backend.max_seq_per_slot() {
+            guard.event("warn", format!("Stopped before Round {}: context limit reached", round));
             break;
         }
 
         rounds_used = round;
-        pipeline.telemetry.deep_refinements.fetch_add(1, Ordering::Relaxed);
+        backend.record_deep_refinement();
+        guard.inc_judge_synthesis();
         let rep_think_cap = compute_think_budget(
             cand_budget,
             Some(eff_req),
@@ -1389,37 +1512,96 @@ pub fn run_execution_verify(
         )
         .map(|c| if c == 0 { 0 } else { (c * 75 / 100).clamp(512, 8192) });
 
-        eprintln!(
-            "[exec-verify] Round {}/{}: Live-KV self-debug repair (prompt={} tok, think_cap={:?})...",
-            round, max_rounds, rep_ids.len(), rep_think_cap
-        );
-        let rep_params = SamplingParams {
-            temperature: 0.0,
-            top_p: 1.0,
-            min_p: 0.0,
-            top_k: 0,
-            repetition_penalty: 1.0,
-            seed: None,
-            think_budget: rep_think_cap,
-        };
-        let rep_out = pipeline.generate_slot_with_params(
-            &mut primary_lease,
-            &rep_ids,
-            rep_imgs,
-            cand_budget,
-            &rep_params,
-            |t| tokenizer.is_eos(t),
-            |_| true,
-        )?;
-        total_comp_tokens += rep_out.gen_ids.len();
-        let rep_raw = tokenizer.decode(&rep_out.gen_ids)?;
-        let (rep_reason, rep_vis) = split_reasoning(&rep_raw, true);
-        let (rep_lang, rep_code) = extract_code_and_lang(&rep_vis, spec.lang.or(Some(cur_eval.lang)));
-        let rep_eval = evaluate_candidate(rep_lang, &rep_code, spec);
+        let rep_key = format!("r{}_repair", round);
+        let eval_key = format!("r{}_eval", round);
+        let path_id = format!("repair_r{}", round);
+        let prev_status = eval_short_status(&cur_eval);
 
-        eprintln!(
-            "[exec-verify] Round {}/{} eval: {}/{} (all={})",
-            round, max_rounds, rep_eval.passed_tests, rep_eval.total_tests, rep_eval.all_passed
+        guard.set_verify_meta(Some(cur_eval.lang.label()), None, round, max_rounds);
+        guard.set_phase(format!(
+            "Round {}/{}: Live-KV self-debug repair (fixing {}/{} {}) on Slot {}...",
+            round, max_rounds, cur_eval.passed_tests, cur_eval.total_tests, prev_status, slot0
+        ));
+        guard.upsert_stage(
+            &rep_key,
+            &format!("R{} Live-KV Repair", round),
+            "active",
+            format!("Fixing {} ({}/{})", prev_status, cur_eval.passed_tests, cur_eval.total_tests),
+            None,
+        );
+        guard.upsert_stage(&eval_key, &format!("R{} Sandbox", round), "pending", "", None);
+        guard.event(
+            "repair",
+            format!(
+                "Round {}/{}: feeding {}/{} {} error diff into Live-KV self-debug on Slot {}",
+                round, max_rounds, cur_eval.passed_tests, cur_eval.total_tests, prev_status, slot0
+            ),
+        );
+
+        let rep_ctr = guard.start_path(
+            &path_id,
+            &format!("Repair R{} · Live-KV Debug", round),
+            "repair",
+            Some(slot0),
+            "T=0.0 · Live-KV error feedback",
+            rep_think_cap,
+        );
+        let rep_params = GenParams::greedy(rep_think_cap);
+        let t_rep = Instant::now();
+        let mut rep_cb = |toks: &[i32]| {
+            rep_ctr.add(toks.len());
+            true
+        };
+        let rep_out = backend.generate_slot(&mut primary_slot, &rep_prep, cand_budget, &rep_params, &mut rep_cb)?;
+        let rep_ms = t_rep.elapsed().as_millis() as u64;
+        total_comp_tokens += rep_out.gen_ids.len();
+        guard.finish_path(&path_id, "done", rep_out.gen_ids.len(), rep_ms, "Running sandbox verification...");
+        guard.update_stage(&rep_key, "done", format!("{} tok patch", rep_out.gen_ids.len()), Some(rep_ms));
+
+        let rep_raw = backend.decode_tokens(&rep_out.gen_ids)?;
+        let (rep_reason, rep_vis) = backend.split_reasoning(&rep_raw, true);
+        let (rep_lang, rep_code) = extract_code_and_lang(&rep_vis, spec.lang.or(Some(cur_eval.lang)));
+
+        guard.set_phase(format!("Round {}/{}: Re-running {} sandbox tests...", round, max_rounds, rep_lang.label()));
+        guard.update_stage(&eval_key, "active", format!("{} · {}", rep_lang.label(), tests_desc), None);
+        let t_reval = Instant::now();
+        let rep_eval = evaluate_candidate(rep_lang, &rep_code, spec);
+        let reval_ms = t_reval.elapsed().as_millis() as u64;
+        guard.inc_sandbox_run();
+
+        let rep_st = eval_short_status(&rep_eval);
+        guard.update_path_eval(
+            &path_id,
+            if rep_eval.all_passed { "winner" } else { "done" },
+            None,
+            Some(rep_eval.passed_tests),
+            Some(rep_eval.total_tests),
+            Some(rep_st.clone()),
+            format!("{} {}/{} ({})", rep_eval.lang.label(), rep_eval.passed_tests, rep_eval.total_tests, rep_st),
+        );
+        guard.update_stage(
+            &eval_key,
+            if rep_eval.all_passed {
+                "pass"
+            } else if rep_eval.passed_tests > best_eval.passed_tests {
+                "warn"
+            } else {
+                "fail"
+            },
+            format!("{}/{} {}", rep_eval.passed_tests, rep_eval.total_tests, rep_st),
+            Some(reval_ms),
+        );
+        guard.event(
+            if rep_eval.all_passed { "pass" } else { "sandbox" },
+            format!(
+                "R{} Sandbox ({}ms): {}/{} {} {}",
+                round,
+                reval_ms,
+                rep_eval.passed_tests,
+                rep_eval.total_tests,
+                rep_st,
+                if rep_eval.all_passed { "-> FIXED!" } else { "" }
+            ),
         );
 
         cur_vis = rep_vis.clone();
@@ -1430,16 +1612,39 @@ pub fn run_execution_verify(
             best_eval = rep_eval;
             best_vis = rep_vis;
             best_fin = rep_out.finish_reason;
+            best_path_id = path_id;
         }
         if best_eval.all_passed {
             break;
         }
     }
 
-    // Emit clean uncontaminated raw text (Round 1 winning reasoning + final verified solution!)
     let clean_raw = compose_clean_raw(best_reason.as_deref(), &best_vis);
-    if let Ok(clean_ids) = tokenizer.encode(&clean_raw) {
+    if let Ok(clean_ids) = backend.encode_text(&clean_raw) {
         let _ = on_final_tokens(&clean_ids);
+    }
+
+    guard.update_path_eval(&best_path_id, "winner", None, None, None, None, "");
+    if best_eval.all_passed {
+        guard.inc_verify_pass_repaired();
+        guard.complete(
+            format!("Self-debugged to {}/{} PASS in Round {}", best_eval.passed_tests, best_eval.total_tests, rounds_used),
+            total_comp_tokens,
+            pre_meta.cached_tokens,
+        );
+    } else {
+        guard.inc_verify_failed();
+        guard.complete(
+            format!(
+                "Best {}/{} ({}) after {} rounds",
+                best_eval.passed_tests,
+                best_eval.total_tests,
+                eval_short_status(&best_eval),
+                rounds_used
+            ),
+            total_comp_tokens,
+            pre_meta.cached_tokens,
+        );
     }
 
     Ok(VerifiedSolveResult {
@@ -1447,7 +1652,7 @@ pub fn run_execution_verify(
             raw_text: clean_raw,
             completion_tokens: total_comp_tokens,
             finish_reason: best_fin,
-            cached_tokens: pre.cached_tokens,
+            cached_tokens: pre_meta.cached_tokens,
             started_think: true,
             meta_reasoning_prefix: String::new(),
         },
@@ -1474,17 +1679,11 @@ mod tests {
 ### Problem Statement
 Given two integers A and B, print A + B.
 
-### Input
-The input is given from Standard Input in the following format:
-A B
-
 ### Sample Input 1
 2 3
 
 ### Sample Output 1
 5
-
-In this sample, 2 + 3 = 5.
 
 ### Sample Input 2
 ```
@@ -1515,6 +1714,7 @@ In this sample, 2 + 3 = 5.
             test_code: None,
             max_rounds: 2,
             timeout_s: 1.5,
+            sandbox_mode: SandboxMode::Auto,
         };
         let ok_code = "a, b = map(int, input().split())\nprint(a + b)\n";
         let ev_ok = evaluate_candidate(CodeLang::Python, ok_code, &spec);
@@ -1543,6 +1743,7 @@ In this sample, 2 + 3 = 5.
             ),
             max_rounds: 2,
             timeout_s: 3.0,
+            sandbox_mode: SandboxMode::Auto,
         };
         let ok_rs = "pub fn add(a: i32, b: i32) -> i32 { a + b }";
         let ev = evaluate_candidate(CodeLang::Rust, ok_rs, &spec);
@@ -1552,5 +1753,27 @@ In this sample, 2 + 3 = 5.
         let ev_bad = evaluate_candidate(CodeLang::Rust, bad_rs, &spec);
         assert!(ev_bad.compiled);
         assert!(!ev_bad.all_passed);
+
+        // Adversarial test: compiled Rust binary must be blocked from reading /etc/passwd, /home, and opening TCP sockets!
+        let attack_spec = CodeVerifySpec {
+            lang: Some(CodeLang::Rust),
+            io_cases: vec![IoTestCase { input: "".into(), output: "ALL_BLOCKED\n".into() }],
+            test_code: None,
+            max_rounds: 1,
+            timeout_s: 3.0,
+            sandbox_mode: SandboxMode::Auto,
+        };
+        let attack_rs = r#"
+use std::fs;
+use std::net::TcpStream;
+fn main() {
+    assert!(fs::read_to_string("/etc/passwd").is_err(), "escaped /etc/passwd!");
+    assert!(fs::read_dir("/home").is_err(), "escaped /home!");
+    assert!(TcpStream::connect("127.0.0.1:8000").is_err(), "escaped TCP network!");
+    println!("ALL_BLOCKED");
+}
+"#;
+        let ev_atk = evaluate_candidate(CodeLang::Rust, attack_rs, &attack_spec);
+        assert!(ev_atk.all_passed, "Rust binary sandbox check failed: {:?}", ev_atk);
     }
 }
