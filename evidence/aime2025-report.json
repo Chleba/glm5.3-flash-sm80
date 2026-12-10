@@ -1,0 +1,518 @@
+{
+  "benchmark": "Official AIME 2025 (math-ai/aime25, AIME I & II)",
+  "num_tasks": 30,
+  "models": {
+    "glm-5.3-flash@high": {
+      "model": "glm-5.3-flash",
+      "effort": "high",
+      "passed": 24,
+      "total": 30,
+      "pass_rate_pct": 80.0,
+      "wall_s": 831.2,
+      "failed_ids": [
+        "4",
+        "13",
+        "14",
+        "23",
+        "25",
+        "29"
+      ],
+      "tasks": {
+        "0": {
+          "gold": 70,
+          "pred": 70,
+          "passed": true,
+          "elapsed_s": 2.93,
+          "comp_tokens": 377,
+          "error": ""
+        },
+        "2": {
+          "gold": 16,
+          "pred": 16,
+          "passed": true,
+          "elapsed_s": 5.42,
+          "comp_tokens": 733,
+          "error": ""
+        },
+        "3": {
+          "gold": 117,
+          "pred": 117,
+          "passed": true,
+          "elapsed_s": 5.66,
+          "comp_tokens": 756,
+          "error": ""
+        },
+        "4": {
+          "gold": 279,
+          "pred": 297,
+          "passed": false,
+          "elapsed_s": 13.22,
+          "comp_tokens": 1658,
+          "error": "got=297 exp=279"
+        },
+        "5": {
+          "gold": 504,
+          "pred": 504,
+          "passed": true,
+          "elapsed_s": 4.71,
+          "comp_tokens": 585,
+          "error": ""
+        },
+        "6": {
+          "gold": 821,
+          "pred": 821,
+          "passed": true,
+          "elapsed_s": 19.64,
+          "comp_tokens": 1921,
+          "error": ""
+        },
+        "7": {
+          "gold": 77,
+          "pred": 77,
+          "passed": true,
+          "elapsed_s": 47.38,
+          "comp_tokens": 5776,
+          "error": ""
+        },
+        "8": {
+          "gold": 62,
+          "pred": 62,
+          "passed": true,
+          "elapsed_s": 18.19,
+          "comp_tokens": 2667,
+          "error": ""
+        },
+        "1": {
+          "gold": 588,
+          "pred": 588,
+          "passed": true,
+          "elapsed_s": 127.76,
+          "comp_tokens": 13048,
+          "error": ""
+        },
+        "10": {
+          "gold": 259,
+          "pred": 259,
+          "passed": true,
+          "elapsed_s": 99.19,
+          "comp_tokens": 11303,
+          "error": ""
+        },
+        "9": {
+          "gold": 81,
+          "pred": 81,
+          "passed": true,
+          "elapsed_s": 121.02,
+          "comp_tokens": 13089,
+          "error": ""
+        },
+        "11": {
+          "gold": 510,
+          "pred": 510,
+          "passed": true,
+          "elapsed_s": 47.43,
+          "comp_tokens": 5480,
+          "error": ""
+        },
+        "12": {
+          "gold": 204,
+          "pred": 204,
+          "passed": true,
+          "elapsed_s": 126.83,
+          "comp_tokens": 13089,
+          "error": ""
+        },
+        "13": {
+          "gold": 60,
+          "pred": 65,
+          "passed": false,
+          "elapsed_s": 122.86,
+          "comp_tokens": 13466,
+          "error": "got=65 exp=60"
+        },
+        "15": {
+          "gold": 468,
+          "pred": 468,
+          "passed": true,
+          "elapsed_s": 11.38,
+          "comp_tokens": 1427,
+          "error": ""
+        },
+        "16": {
+          "gold": 49,
+          "pred": 49,
+          "passed": true,
+          "elapsed_s": 3.88,
+          "comp_tokens": 557,
+          "error": ""
+        },
+        "14": {
+          "gold": 735,
+          "pred": 588,
+          "passed": false,
+          "elapsed_s": 120.68,
+          "comp_tokens": 13279,
+          "error": "got=588 exp=735"
+        },
+        "18": {
+          "gold": 106,
+          "pred": 106,
+          "passed": true,
+          "elapsed_s": 8.14,
+          "comp_tokens": 1164,
+          "error": ""
+        },
+        "17": {
+          "gold": 82,
+          "pred": 82,
+          "passed": true,
+          "elapsed_s": 107.42,
+          "comp_tokens": 13115,
+          "error": ""
+        },
+        "20": {
+          "gold": 293,
+          "pred": 293,
+          "passed": true,
+          "elapsed_s": 8.06,
+          "comp_tokens": 1074,
+          "error": ""
+        },
+        "21": {
+          "gold": 237,
+          "pred": 237,
+          "passed": true,
+          "elapsed_s": 6.89,
+          "comp_tokens": 905,
+          "error": ""
+        },
+        "22": {
+          "gold": 610,
+          "pred": 610,
+          "passed": true,
+          "elapsed_s": 34.17,
+          "comp_tokens": 3741,
+          "error": ""
+        },
+        "23": {
+          "gold": 149,
+          "pred": 62,
+          "passed": false,
+          "elapsed_s": 8.82,
+          "comp_tokens": 1127,
+          "error": "got=62 exp=149"
+        },
+        "24": {
+          "gold": 907,
+          "pred": 907,
+          "passed": true,
+          "elapsed_s": 17.31,
+          "comp_tokens": 2012,
+          "error": ""
+        },
+        "19": {
+          "gold": 336,
+          "pred": 336,
+          "passed": true,
+          "elapsed_s": 105.15,
+          "comp_tokens": 13296,
+          "error": ""
+        },
+        "25": {
+          "gold": 113,
+          "pred": 2,
+          "passed": false,
+          "elapsed_s": 8.29,
+          "comp_tokens": 1047,
+          "error": "got=2 exp=113"
+        },
+        "26": {
+          "gold": 19,
+          "pred": 19,
+          "passed": true,
+          "elapsed_s": 27.29,
+          "comp_tokens": 3172,
+          "error": ""
+        },
+        "28": {
+          "gold": 104,
+          "pred": 104,
+          "passed": true,
+          "elapsed_s": 53.62,
+          "comp_tokens": 6835,
+          "error": ""
+        },
+        "27": {
+          "gold": 248,
+          "pred": 248,
+          "passed": true,
+          "elapsed_s": 79.37,
+          "comp_tokens": 9694,
+          "error": ""
+        },
+        "29": {
+          "gold": 240,
+          "pred": 2,
+          "passed": false,
+          "elapsed_s": 151.28,
+          "comp_tokens": 16384,
+          "error": "got=2 exp=240"
+        }
+      }
+    },
+    "glm-5.3-flash-pro@high": {
+      "model": "glm-5.3-flash-pro",
+      "effort": "high",
+      "passed": 28,
+      "total": 30,
+      "pass_rate_pct": 93.33,
+      "wall_s": 5183.4,
+      "failed_ids": [
+        "13",
+        "25"
+      ],
+      "tasks": {
+        "0": {
+          "gold": 70,
+          "pred": 70,
+          "passed": true,
+          "elapsed_s": 13.71,
+          "comp_tokens": 1072,
+          "error": ""
+        },
+        "1": {
+          "gold": 588,
+          "pred": 588,
+          "passed": true,
+          "elapsed_s": 270.19,
+          "comp_tokens": 22531,
+          "error": ""
+        },
+        "2": {
+          "gold": 16,
+          "pred": 16,
+          "passed": true,
+          "elapsed_s": 30.35,
+          "comp_tokens": 1987,
+          "error": ""
+        },
+        "3": {
+          "gold": 117,
+          "pred": 117,
+          "passed": true,
+          "elapsed_s": 26.13,
+          "comp_tokens": 1723,
+          "error": ""
+        },
+        "4": {
+          "gold": 279,
+          "pred": 279,
+          "passed": true,
+          "elapsed_s": 49.6,
+          "comp_tokens": 3730,
+          "error": ""
+        },
+        "5": {
+          "gold": 504,
+          "pred": 504,
+          "passed": true,
+          "elapsed_s": 19.29,
+          "comp_tokens": 1692,
+          "error": ""
+        },
+        "6": {
+          "gold": 821,
+          "pred": 821,
+          "passed": true,
+          "elapsed_s": 69.97,
+          "comp_tokens": 6046,
+          "error": ""
+        },
+        "7": {
+          "gold": 77,
+          "pred": 77,
+          "passed": true,
+          "elapsed_s": 27.87,
+          "comp_tokens": 2319,
+          "error": ""
+        },
+        "8": {
+          "gold": 62,
+          "pred": 62,
+          "passed": true,
+          "elapsed_s": 271.59,
+          "comp_tokens": 13239,
+          "error": ""
+        },
+        "9": {
+          "gold": 81,
+          "pred": 81,
+          "passed": true,
+          "elapsed_s": 299.89,
+          "comp_tokens": 17337,
+          "error": ""
+        },
+        "10": {
+          "gold": 259,
+          "pred": 259,
+          "passed": true,
+          "elapsed_s": 146.4,
+          "comp_tokens": 13440,
+          "error": ""
+        },
+        "11": {
+          "gold": 510,
+          "pred": 510,
+          "passed": true,
+          "elapsed_s": 303.53,
+          "comp_tokens": 16463,
+          "error": ""
+        },
+        "12": {
+          "gold": 204,
+          "pred": 204,
+          "passed": true,
+          "elapsed_s": 303.74,
+          "comp_tokens": 27087,
+          "error": ""
+        },
+        "13": {
+          "gold": 60,
+          "pred": 122,
+          "passed": false,
+          "elapsed_s": 340.04,
+          "comp_tokens": 28012,
+          "error": "got=122 exp=60"
+        },
+        "14": {
+          "gold": 735,
+          "pred": 735,
+          "passed": true,
+          "elapsed_s": 286.57,
+          "comp_tokens": 25691,
+          "error": ""
+        },
+        "15": {
+          "gold": 468,
+          "pred": 468,
+          "passed": true,
+          "elapsed_s": 237.7,
+          "comp_tokens": 10169,
+          "error": ""
+        },
+        "16": {
+          "gold": 49,
+          "pred": 49,
+          "passed": true,
+          "elapsed_s": 18.4,
+          "comp_tokens": 1450,
+          "error": ""
+        },
+        "17": {
+          "gold": 82,
+          "pred": 82,
+          "passed": true,
+          "elapsed_s": 267.47,
+          "comp_tokens": 21745,
+          "error": ""
+        },
+        "18": {
+          "gold": 106,
+          "pred": 106,
+          "passed": true,
+          "elapsed_s": 237.19,
+          "comp_tokens": 14095,
+          "error": ""
+        },
+        "19": {
+          "gold": 336,
+          "pred": 336,
+          "passed": true,
+          "elapsed_s": 287.99,
+          "comp_tokens": 24191,
+          "error": ""
+        },
+        "20": {
+          "gold": 293,
+          "pred": 293,
+          "passed": true,
+          "elapsed_s": 33.25,
+          "comp_tokens": 2204,
+          "error": ""
+        },
+        "21": {
+          "gold": 237,
+          "pred": 237,
+          "passed": true,
+          "elapsed_s": 58.38,
+          "comp_tokens": 5287,
+          "error": ""
+        },
+        "22": {
+          "gold": 610,
+          "pred": 610,
+          "passed": true,
+          "elapsed_s": 226.29,
+          "comp_tokens": 19837,
+          "error": ""
+        },
+        "23": {
+          "gold": 149,
+          "pred": 149,
+          "passed": true,
+          "elapsed_s": 245.49,
+          "comp_tokens": 10562,
+          "error": ""
+        },
+        "24": {
+          "gold": 907,
+          "pred": 907,
+          "passed": true,
+          "elapsed_s": 51.19,
+          "comp_tokens": 5740,
+          "error": ""
+        },
+        "25": {
+          "gold": 113,
+          "pred": 129,
+          "passed": false,
+          "elapsed_s": 236.87,
+          "comp_tokens": 10498,
+          "error": "got=129 exp=113"
+        },
+        "26": {
+          "gold": 19,
+          "pred": 19,
+          "passed": true,
+          "elapsed_s": 99.17,
+          "comp_tokens": 11571,
+          "error": ""
+        },
+        "27": {
+          "gold": 248,
+          "pred": 248,
+          "passed": true,
+          "elapsed_s": 244.04,
+          "comp_tokens": 23353,
+          "error": ""
+        },
+        "28": {
+          "gold": 104,
+          "pred": 104,
+          "passed": true,
+          "elapsed_s": 163.83,
+          "comp_tokens": 11741,
+          "error": ""
+        },
+        "29": {
+          "gold": 240,
+          "pred": 240,
+          "passed": true,
+          "elapsed_s": 317.27,
+          "comp_tokens": 27613,
+          "error": ""
+        }
+      }
+    }
+  }
+}

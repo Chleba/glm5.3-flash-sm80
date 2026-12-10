@@ -1,0 +1,3763 @@
+{
+  "benchmark": "Official EvalPlus MBPP & MBPP+ v0.2.0",
+  "num_tasks": 378,
+  "primary": {
+    "model": "glm-5.3-flash",
+    "effort": "low",
+    "mbpp_pass": 360,
+    "mbpp_pct": 95.24,
+    "mbpp_plus_pass": 308,
+    "mbpp_plus_pct": 81.48,
+    "wall_s": 167.6,
+    "failed_plus_ids": [
+      "Mbpp/102",
+      "Mbpp/103",
+      "Mbpp/109",
+      "Mbpp/113",
+      "Mbpp/123",
+      "Mbpp/125",
+      "Mbpp/126",
+      "Mbpp/137",
+      "Mbpp/161",
+      "Mbpp/167",
+      "Mbpp/223",
+      "Mbpp/235",
+      "Mbpp/244",
+      "Mbpp/261",
+      "Mbpp/267",
+      "Mbpp/276",
+      "Mbpp/278",
+      "Mbpp/283",
+      "Mbpp/294",
+      "Mbpp/300",
+      "Mbpp/305",
+      "Mbpp/310",
+      "Mbpp/311",
+      "Mbpp/392",
+      "Mbpp/398",
+      "Mbpp/406",
+      "Mbpp/410",
+      "Mbpp/415",
+      "Mbpp/427",
+      "Mbpp/440",
+      "Mbpp/448",
+      "Mbpp/451",
+      "Mbpp/459",
+      "Mbpp/468",
+      "Mbpp/473",
+      "Mbpp/556",
+      "Mbpp/558",
+      "Mbpp/559",
+      "Mbpp/564",
+      "Mbpp/576",
+      "Mbpp/577",
+      "Mbpp/579",
+      "Mbpp/589",
+      "Mbpp/590",
+      "Mbpp/593",
+      "Mbpp/597",
+      "Mbpp/603",
+      "Mbpp/620",
+      "Mbpp/622",
+      "Mbpp/630",
+      "Mbpp/639",
+      "Mbpp/735",
+      "Mbpp/737",
+      "Mbpp/739",
+      "Mbpp/74",
+      "Mbpp/742",
+      "Mbpp/748",
+      "Mbpp/753",
+      "Mbpp/759",
+      "Mbpp/765",
+      "Mbpp/769",
+      "Mbpp/771",
+      "Mbpp/787",
+      "Mbpp/790",
+      "Mbpp/792",
+      "Mbpp/794",
+      "Mbpp/800",
+      "Mbpp/806",
+      "Mbpp/92",
+      "Mbpp/99"
+    ],
+    "tasks": {
+      "Mbpp/4": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.82,
+        "comp_tokens": 27
+      },
+      "Mbpp/2": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 2.1,
+        "comp_tokens": 34
+      },
+      "Mbpp/6": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 2.13,
+        "comp_tokens": 43
+      },
+      "Mbpp/7": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.96,
+        "comp_tokens": 31
+      },
+      "Mbpp/8": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.68,
+        "comp_tokens": 22
+      },
+      "Mbpp/3": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 2.84,
+        "comp_tokens": 84
+      },
+      "Mbpp/9": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.29,
+        "comp_tokens": 52
+      },
+      "Mbpp/12": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.65,
+        "comp_tokens": 18
+      },
+      "Mbpp/17": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.68,
+        "comp_tokens": 20
+      },
+      "Mbpp/14": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.36,
+        "comp_tokens": 51
+      },
+      "Mbpp/16": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.76,
+        "comp_tokens": 35
+      },
+      "Mbpp/19": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.67,
+        "comp_tokens": 20
+      },
+      "Mbpp/11": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 2.11,
+        "comp_tokens": 102
+      },
+      "Mbpp/18": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.91,
+        "comp_tokens": 38
+      },
+      "Mbpp/58": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.82,
+        "comp_tokens": 39
+      },
+      "Mbpp/57": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.04,
+        "comp_tokens": 41
+      },
+      "Mbpp/20": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.75,
+        "comp_tokens": 87
+      },
+      "Mbpp/62": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.63,
+        "comp_tokens": 15
+      },
+      "Mbpp/59": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.69,
+        "comp_tokens": 25
+      },
+      "Mbpp/56": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.8,
+        "comp_tokens": 82
+      },
+      "Mbpp/64": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.81,
+        "comp_tokens": 27
+      },
+      "Mbpp/61": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.62,
+        "comp_tokens": 84
+      },
+      "Mbpp/65": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.3,
+        "comp_tokens": 52
+      },
+      "Mbpp/66": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.83,
+        "comp_tokens": 25
+      },
+      "Mbpp/68": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.12,
+        "comp_tokens": 62
+      },
+      "Mbpp/67": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.96,
+        "comp_tokens": 121
+      },
+      "Mbpp/63": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 3.45,
+        "comp_tokens": 159
+      },
+      "Mbpp/69": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.7,
+        "comp_tokens": 105
+      },
+      "Mbpp/70": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.91,
+        "comp_tokens": 46
+      },
+      "Mbpp/75": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.88,
+        "comp_tokens": 35
+      },
+      "Mbpp/72": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.25,
+        "comp_tokens": 53
+      },
+      "Mbpp/71": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.96,
+        "comp_tokens": 108
+      },
+      "Mbpp/79": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.65,
+        "comp_tokens": 22
+      },
+      "Mbpp/74": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[13] mismatch: got=False exp=True",
+        "elapsed_s": 2.0,
+        "comp_tokens": 113
+      },
+      "Mbpp/80": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.92,
+        "comp_tokens": 33
+      },
+      "Mbpp/77": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.81,
+        "comp_tokens": 76
+      },
+      "Mbpp/82": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.87,
+        "comp_tokens": 30
+      },
+      "Mbpp/85": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.89,
+        "comp_tokens": 26
+      },
+      "Mbpp/86": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.96,
+        "comp_tokens": 29
+      },
+      "Mbpp/87": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.17,
+        "comp_tokens": 39
+      },
+      "Mbpp/88": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.97,
+        "comp_tokens": 40
+      },
+      "Mbpp/89": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.6,
+        "comp_tokens": 17
+      },
+      "Mbpp/90": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.72,
+        "comp_tokens": 21
+      },
+      "Mbpp/91": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.76,
+        "comp_tokens": 27
+      },
+      "Mbpp/93": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.4,
+        "comp_tokens": 17
+      },
+      "Mbpp/94": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.67,
+        "comp_tokens": 27
+      },
+      "Mbpp/95": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.64,
+        "comp_tokens": 26
+      },
+      "Mbpp/92": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[11] mismatch: got=False exp=True",
+        "elapsed_s": 2.17,
+        "comp_tokens": 114
+      },
+      "Mbpp/97": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.74,
+        "comp_tokens": 41
+      },
+      "Mbpp/98": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.72,
+        "comp_tokens": 37
+      },
+      "Mbpp/96": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.32,
+        "comp_tokens": 81
+      },
+      "Mbpp/99": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[1] mismatch: got='b101' exp='-101'",
+        "elapsed_s": 0.65,
+        "comp_tokens": 30
+      },
+      "Mbpp/84": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 2.76,
+        "comp_tokens": 124
+      },
+      "Mbpp/102": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got='PythonProgram' exp='___PythonProgram'",
+        "elapsed_s": 0.91,
+        "comp_tokens": 29
+      },
+      "Mbpp/101": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.99,
+        "comp_tokens": 41
+      },
+      "Mbpp/100": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.42,
+        "comp_tokens": 49
+      },
+      "Mbpp/104": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.86,
+        "comp_tokens": 25
+      },
+      "Mbpp/105": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.83,
+        "comp_tokens": 23
+      },
+      "Mbpp/106": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.91,
+        "comp_tokens": 25
+      },
+      "Mbpp/103": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got=1 exp=0",
+        "elapsed_s": 1.99,
+        "comp_tokens": 95
+      },
+      "Mbpp/108": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.13,
+        "comp_tokens": 33
+      },
+      "Mbpp/113": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got=False exp=None",
+        "elapsed_s": 0.89,
+        "comp_tokens": 28
+      },
+      "Mbpp/111": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.2,
+        "comp_tokens": 53
+      },
+      "Mbpp/116": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.6,
+        "comp_tokens": 22
+      },
+      "Mbpp/109": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[2] mismatch: got=2 exp=1",
+        "elapsed_s": 2.17,
+        "comp_tokens": 83
+      },
+      "Mbpp/118": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.76,
+        "comp_tokens": 17
+      },
+      "Mbpp/120": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.05,
+        "comp_tokens": 28
+      },
+      "Mbpp/119": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.12,
+        "comp_tokens": 34
+      },
+      "Mbpp/125": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got=-1 exp=0",
+        "elapsed_s": 1.5,
+        "comp_tokens": 98
+      },
+      "Mbpp/127": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.34,
+        "comp_tokens": 18
+      },
+      "Mbpp/128": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.46,
+        "comp_tokens": 29
+      },
+      "Mbpp/129": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.07,
+        "comp_tokens": 129
+      },
+      "Mbpp/130": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.58,
+        "comp_tokens": 39
+      },
+      "Mbpp/131": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.99,
+        "comp_tokens": 120
+      },
+      "Mbpp/132": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.35,
+        "comp_tokens": 18
+      },
+      "Mbpp/133": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.48,
+        "comp_tokens": 27
+      },
+      "Mbpp/135": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.35,
+        "comp_tokens": 23
+      },
+      "Mbpp/137": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got=0.0 exp=inf",
+        "elapsed_s": 0.62,
+        "comp_tokens": 50
+      },
+      "Mbpp/138": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 2.3,
+        "comp_tokens": 219
+      },
+      "Mbpp/139": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.46,
+        "comp_tokens": 26
+      },
+      "Mbpp/140": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.49,
+        "comp_tokens": 36
+      },
+      "Mbpp/141": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.91,
+        "comp_tokens": 103
+      },
+      "Mbpp/142": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.52,
+        "comp_tokens": 47
+      },
+      "Mbpp/145": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.52,
+        "comp_tokens": 26
+      },
+      "Mbpp/124": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 13.92,
+        "comp_tokens": 1030
+      },
+      "Mbpp/161": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[9] exc: TypeError: unhashable type: 'list'",
+        "elapsed_s": 0.5,
+        "comp_tokens": 31
+      },
+      "Mbpp/160": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.63,
+        "comp_tokens": 154
+      },
+      "Mbpp/165": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.55,
+        "comp_tokens": 42
+      },
+      "Mbpp/166": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.27,
+        "comp_tokens": 131
+      },
+      "Mbpp/167": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[18] mismatch: got=1 exp=True",
+        "elapsed_s": 0.87,
+        "comp_tokens": 59
+      },
+      "Mbpp/168": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.32,
+        "comp_tokens": 17
+      },
+      "Mbpp/170": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.44,
+        "comp_tokens": 26
+      },
+      "Mbpp/162": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 2.54,
+        "comp_tokens": 207
+      },
+      "Mbpp/171": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.59,
+        "comp_tokens": 21
+      },
+      "Mbpp/172": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.55,
+        "comp_tokens": 19
+      },
+      "Mbpp/222": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.65,
+        "comp_tokens": 46
+      },
+      "Mbpp/223": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[1] exc: IndexError: list index out of range",
+        "elapsed_s": 0.98,
+        "comp_tokens": 76
+      },
+      "Mbpp/224": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.55,
+        "comp_tokens": 21
+      },
+      "Mbpp/226": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.48,
+        "comp_tokens": 18
+      },
+      "Mbpp/227": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.5,
+        "comp_tokens": 24
+      },
+      "Mbpp/230": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.32,
+        "comp_tokens": 20
+      },
+      "Mbpp/232": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.65,
+        "comp_tokens": 28
+      },
+      "Mbpp/233": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.61,
+        "comp_tokens": 31
+      },
+      "Mbpp/126": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "timeout",
+        "plus_err": "timeout",
+        "elapsed_s": 1.25,
+        "comp_tokens": 76
+      },
+      "Mbpp/123": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "timeout",
+        "plus_err": "timeout",
+        "elapsed_s": 2.16,
+        "comp_tokens": 133
+      },
+      "Mbpp/234": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.87,
+        "comp_tokens": 17
+      },
+      "Mbpp/238": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.83,
+        "comp_tokens": 32
+      },
+      "Mbpp/237": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.61,
+        "comp_tokens": 71
+      },
+      "Mbpp/240": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.58,
+        "comp_tokens": 25
+      },
+      "Mbpp/242": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.66,
+        "comp_tokens": 18
+      },
+      "Mbpp/235": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[0] mismatch: got=2863311530 exp=10",
+        "plus_err": "base[0] mismatch: got=2863311530 exp=10",
+        "elapsed_s": 3.04,
+        "comp_tokens": 109
+      },
+      "Mbpp/244": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] exc: ValueError: isqrt() argument must be nonnegative",
+        "elapsed_s": 1.29,
+        "comp_tokens": 53
+      },
+      "Mbpp/250": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.54,
+        "comp_tokens": 19
+      },
+      "Mbpp/239": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 3.02,
+        "comp_tokens": 161
+      },
+      "Mbpp/251": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.85,
+        "comp_tokens": 36
+      },
+      "Mbpp/252": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.83,
+        "comp_tokens": 40
+      },
+      "Mbpp/253": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.76,
+        "comp_tokens": 32
+      },
+      "Mbpp/245": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 2.99,
+        "comp_tokens": 182
+      },
+      "Mbpp/247": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 2.61,
+        "comp_tokens": 174
+      },
+      "Mbpp/257": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.72,
+        "comp_tokens": 19
+      },
+      "Mbpp/259": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.01,
+        "comp_tokens": 57
+      },
+      "Mbpp/256": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.43,
+        "comp_tokens": 97
+      },
+      "Mbpp/262": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.5,
+        "comp_tokens": 23
+      },
+      "Mbpp/261": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[5] mismatch: got=(1, 1, 1, 0) exp=(1.0, 1.0, 1.0, 0.75)",
+        "elapsed_s": 0.97,
+        "comp_tokens": 40
+      },
+      "Mbpp/265": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.53,
+        "comp_tokens": 26
+      },
+      "Mbpp/266": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.46,
+        "comp_tokens": 21
+      },
+      "Mbpp/267": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] exc: TypeError: 'float' object cannot be interpreted as an integer",
+        "elapsed_s": 0.63,
+        "comp_tokens": 37
+      },
+      "Mbpp/264": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 2.0,
+        "comp_tokens": 128
+      },
+      "Mbpp/269": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.53,
+        "comp_tokens": 15
+      },
+      "Mbpp/268": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.97,
+        "comp_tokens": 47
+      },
+      "Mbpp/255": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.75,
+        "comp_tokens": 32
+      },
+      "Mbpp/272": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.59,
+        "comp_tokens": 23
+      },
+      "Mbpp/270": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.68,
+        "comp_tokens": 74
+      },
+      "Mbpp/273": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.84,
+        "comp_tokens": 41
+      },
+      "Mbpp/274": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.77,
+        "comp_tokens": 41
+      },
+      "Mbpp/276": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[20] mismatch: got=8.482300164692443e+37 exp=8.482300164692441e+37",
+        "elapsed_s": 0.7,
+        "comp_tokens": 28
+      },
+      "Mbpp/277": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.73,
+        "comp_tokens": 31
+      },
+      "Mbpp/279": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.48,
+        "comp_tokens": 26
+      },
+      "Mbpp/278": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[0] mismatch: got=5 exp=4",
+        "plus_err": "base[0] mismatch: got=5 exp=4",
+        "elapsed_s": 0.9,
+        "comp_tokens": 49
+      },
+      "Mbpp/281": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.6,
+        "comp_tokens": 20
+      },
+      "Mbpp/280": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.93,
+        "comp_tokens": 42
+      },
+      "Mbpp/282": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.67,
+        "comp_tokens": 32
+      },
+      "Mbpp/284": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.52,
+        "comp_tokens": 23
+      },
+      "Mbpp/283": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[36] mismatch: got=True exp=False",
+        "elapsed_s": 1.28,
+        "comp_tokens": 81
+      },
+      "Mbpp/285": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.82,
+        "comp_tokens": 38
+      },
+      "Mbpp/286": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 2.1,
+        "comp_tokens": 196
+      },
+      "Mbpp/290": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.58,
+        "comp_tokens": 44
+      },
+      "Mbpp/287": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.57,
+        "comp_tokens": 34
+      },
+      "Mbpp/292": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.56,
+        "comp_tokens": 22
+      },
+      "Mbpp/293": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.85,
+        "comp_tokens": 47
+      },
+      "Mbpp/294": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[97] exc: ValueError: max() iterable argument is empty",
+        "elapsed_s": 0.63,
+        "comp_tokens": 36
+      },
+      "Mbpp/271": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.97,
+        "comp_tokens": 52
+      },
+      "Mbpp/297": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.08,
+        "comp_tokens": 50
+      },
+      "Mbpp/299": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.01,
+        "comp_tokens": 52
+      },
+      "Mbpp/300": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[6] mismatch: got=1.008913445455642e+29 exp=1.0089134454556417e+29",
+        "elapsed_s": 1.13,
+        "comp_tokens": 58
+      },
+      "Mbpp/296": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 2.79,
+        "comp_tokens": 183
+      },
+      "Mbpp/301": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.95,
+        "comp_tokens": 54
+      },
+      "Mbpp/305": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[1] mismatch: got=() exp=None",
+        "elapsed_s": 1.45,
+        "comp_tokens": 74
+      },
+      "Mbpp/308": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.12,
+        "comp_tokens": 56
+      },
+      "Mbpp/309": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.65,
+        "comp_tokens": 21
+      },
+      "Mbpp/310": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[10] mismatch: got=('\\n', '\\t') exp=()",
+        "elapsed_s": 1.2,
+        "comp_tokens": 60
+      },
+      "Mbpp/312": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.66,
+        "comp_tokens": 34
+      },
+      "Mbpp/306": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 3.79,
+        "comp_tokens": 230
+      },
+      "Mbpp/311": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[2] mismatch: got=31 exp=15",
+        "plus_err": "base[2] mismatch: got=31 exp=15",
+        "elapsed_s": 2.51,
+        "comp_tokens": 146
+      },
+      "Mbpp/388": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.92,
+        "comp_tokens": 51
+      },
+      "Mbpp/390": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.74,
+        "comp_tokens": 24
+      },
+      "Mbpp/391": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.01,
+        "comp_tokens": 39
+      },
+      "Mbpp/394": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.55,
+        "comp_tokens": 27
+      },
+      "Mbpp/389": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.08,
+        "comp_tokens": 44
+      },
+      "Mbpp/395": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.65,
+        "comp_tokens": 48
+      },
+      "Mbpp/392": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[14] mismatch: got=True exp=1",
+        "elapsed_s": 1.44,
+        "comp_tokens": 102
+      },
+      "Mbpp/397": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.69,
+        "comp_tokens": 27
+      },
+      "Mbpp/404": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.67,
+        "comp_tokens": 21
+      },
+      "Mbpp/398": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[1] exc: TypeError: bad operand type for abs(): 'list'",
+        "plus_err": "base[1] exc: TypeError: bad operand type for abs(): 'list'",
+        "elapsed_s": 1.38,
+        "comp_tokens": 61
+      },
+      "Mbpp/405": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.71,
+        "comp_tokens": 23
+      },
+      "Mbpp/406": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[2] mismatch: got=True exp=False",
+        "elapsed_s": 1.17,
+        "comp_tokens": 52
+      },
+      "Mbpp/409": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.04,
+        "comp_tokens": 42
+      },
+      "Mbpp/410": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got=2.5 exp=5",
+        "elapsed_s": 1.34,
+        "comp_tokens": 51
+      },
+      "Mbpp/412": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.87,
+        "comp_tokens": 27
+      },
+      "Mbpp/413": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.94,
+        "comp_tokens": 26
+      },
+      "Mbpp/414": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.86,
+        "comp_tokens": 26
+      },
+      "Mbpp/418": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.74,
+        "comp_tokens": 26
+      },
+      "Mbpp/419": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.83,
+        "comp_tokens": 39
+      },
+      "Mbpp/415": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[1] mismatch: got=(-6, -4) exp=(-4, -6)",
+        "plus_err": "base[1] mismatch: got=(-6, -4) exp=(-4, -6)",
+        "elapsed_s": 1.86,
+        "comp_tokens": 91
+      },
+      "Mbpp/420": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.76,
+        "comp_tokens": 36
+      },
+      "Mbpp/421": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.77,
+        "comp_tokens": 27
+      },
+      "Mbpp/424": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.77,
+        "comp_tokens": 25
+      },
+      "Mbpp/422": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.81,
+        "comp_tokens": 36
+      },
+      "Mbpp/425": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.95,
+        "comp_tokens": 30
+      },
+      "Mbpp/426": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.88,
+        "comp_tokens": 28
+      },
+      "Mbpp/427": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got='026-1-2021' exp='02-1-20216'",
+        "elapsed_s": 1.17,
+        "comp_tokens": 32
+      },
+      "Mbpp/429": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.91,
+        "comp_tokens": 40
+      },
+      "Mbpp/260": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 31.37,
+        "comp_tokens": 1831
+      },
+      "Mbpp/428": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.89,
+        "comp_tokens": 104
+      },
+      "Mbpp/433": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.72,
+        "comp_tokens": 23
+      },
+      "Mbpp/435": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.44,
+        "comp_tokens": 20
+      },
+      "Mbpp/432": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.65,
+        "comp_tokens": 76
+      },
+      "Mbpp/436": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.9,
+        "comp_tokens": 29
+      },
+      "Mbpp/437": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.85,
+        "comp_tokens": 32
+      },
+      "Mbpp/439": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.85,
+        "comp_tokens": 22
+      },
+      "Mbpp/441": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.63,
+        "comp_tokens": 20
+      },
+      "Mbpp/446": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.74,
+        "comp_tokens": 28
+      },
+      "Mbpp/440": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[0] mismatch: got=(0, 6, 'clearly') exp=(0, 7, 'clearly')",
+        "plus_err": "base[0] mismatch: got=(0, 6, 'clearly') exp=(0, 7, 'clearly')",
+        "elapsed_s": 1.71,
+        "comp_tokens": 68
+      },
+      "Mbpp/445": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.39,
+        "comp_tokens": 61
+      },
+      "Mbpp/447": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.83,
+        "comp_tokens": 22
+      },
+      "Mbpp/450": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.74,
+        "comp_tokens": 29
+      },
+      "Mbpp/451": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[2] mismatch: got='' exp='\\n\\t'",
+        "elapsed_s": 0.51,
+        "comp_tokens": 19
+      },
+      "Mbpp/454": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.76,
+        "comp_tokens": 29
+      },
+      "Mbpp/448": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got=0 exp=5",
+        "elapsed_s": 2.53,
+        "comp_tokens": 147
+      },
+      "Mbpp/455": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.65,
+        "comp_tokens": 42
+      },
+      "Mbpp/453": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.81,
+        "comp_tokens": 38
+      },
+      "Mbpp/456": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.76,
+        "comp_tokens": 23
+      },
+      "Mbpp/457": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.79,
+        "comp_tokens": 22
+      },
+      "Mbpp/458": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.7,
+        "comp_tokens": 18
+      },
+      "Mbpp/460": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.87,
+        "comp_tokens": 23
+      },
+      "Mbpp/463": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.18,
+        "comp_tokens": 88
+      },
+      "Mbpp/459": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[2] mismatch: got='hi%^%!s&a(m)est%i*ng' exp='hisamesting'",
+        "elapsed_s": 2.84,
+        "comp_tokens": 143
+      },
+      "Mbpp/465": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.64,
+        "comp_tokens": 32
+      },
+      "Mbpp/462": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 3.04,
+        "comp_tokens": 147
+      },
+      "Mbpp/470": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.07,
+        "comp_tokens": 36
+      },
+      "Mbpp/471": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.85,
+        "comp_tokens": 40
+      },
+      "Mbpp/468": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[0] mismatch: got=45000 exp=3000",
+        "plus_err": "base[0] mismatch: got=45000 exp=3000",
+        "elapsed_s": 1.81,
+        "comp_tokens": 91
+      },
+      "Mbpp/472": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.1,
+        "comp_tokens": 52
+      },
+      "Mbpp/474": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.67,
+        "comp_tokens": 22
+      },
+      "Mbpp/430": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 13.08,
+        "comp_tokens": 681
+      },
+      "Mbpp/477": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.5,
+        "comp_tokens": 15
+      },
+      "Mbpp/475": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.81,
+        "comp_tokens": 29
+      },
+      "Mbpp/473": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[15] mismatch: got={(1, 2, 3), (4, 5, 6)} exp={(1, 2, 3)}",
+        "elapsed_s": 1.69,
+        "comp_tokens": 84
+      },
+      "Mbpp/476": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.74,
+        "comp_tokens": 29
+      },
+      "Mbpp/478": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.83,
+        "comp_tokens": 25
+      },
+      "Mbpp/554": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.85,
+        "comp_tokens": 26
+      },
+      "Mbpp/479": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.06,
+        "comp_tokens": 34
+      },
+      "Mbpp/557": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.74,
+        "comp_tokens": 16
+      },
+      "Mbpp/555": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.72,
+        "comp_tokens": 56
+      },
+      "Mbpp/558": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[1] mismatch: got=14 exp=8",
+        "elapsed_s": 1.53,
+        "comp_tokens": 84
+      },
+      "Mbpp/556": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[6] mismatch: got=-20 exp=0",
+        "elapsed_s": 1.84,
+        "comp_tokens": 93
+      },
+      "Mbpp/560": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.73,
+        "comp_tokens": 35
+      },
+      "Mbpp/559": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] exc: IndexError: list index out of range",
+        "elapsed_s": 1.21,
+        "comp_tokens": 66
+      },
+      "Mbpp/565": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.64,
+        "comp_tokens": 14
+      },
+      "Mbpp/563": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.87,
+        "comp_tokens": 25
+      },
+      "Mbpp/562": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.14,
+        "comp_tokens": 39
+      },
+      "Mbpp/566": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.77,
+        "comp_tokens": 22
+      },
+      "Mbpp/567": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.76,
+        "comp_tokens": 18
+      },
+      "Mbpp/568": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.55,
+        "comp_tokens": 20
+      },
+      "Mbpp/569": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.78,
+        "comp_tokens": 25
+      },
+      "Mbpp/573": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.75,
+        "comp_tokens": 21
+      },
+      "Mbpp/564": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[9] mismatch: got=-11 exp=1",
+        "elapsed_s": 2.48,
+        "comp_tokens": 108
+      },
+      "Mbpp/572": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.39,
+        "comp_tokens": 45
+      },
+      "Mbpp/578": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.23,
+        "comp_tokens": 54
+      },
+      "Mbpp/579": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[2] mismatch: got=(11, 25, 34, 36) exp=(34, 36, 11, 25)",
+        "plus_err": "base[2] mismatch: got=(11, 25, 34, 36) exp=(34, 36, 11, 25)",
+        "elapsed_s": 0.93,
+        "comp_tokens": 37
+      },
+      "Mbpp/577": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[3] exc: TypeError: 'float' object cannot be interpreted as an integer",
+        "elapsed_s": 1.88,
+        "comp_tokens": 87
+      },
+      "Mbpp/580": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.23,
+        "comp_tokens": 59
+      },
+      "Mbpp/585": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.59,
+        "comp_tokens": 33
+      },
+      "Mbpp/576": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[3] mismatch: got=False exp=True",
+        "elapsed_s": 3.49,
+        "comp_tokens": 187
+      },
+      "Mbpp/583": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.62,
+        "comp_tokens": 33
+      },
+      "Mbpp/586": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.8,
+        "comp_tokens": 23
+      },
+      "Mbpp/587": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.75,
+        "comp_tokens": 15
+      },
+      "Mbpp/588": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.73,
+        "comp_tokens": 19
+      },
+      "Mbpp/581": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 3.25,
+        "comp_tokens": 148
+      },
+      "Mbpp/589": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] exc: ValueError: isqrt() argument must be nonnegative",
+        "elapsed_s": 1.31,
+        "comp_tokens": 54
+      },
+      "Mbpp/591": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.03,
+        "comp_tokens": 50
+      },
+      "Mbpp/593": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got='0.0.0.0' exp='0...'",
+        "elapsed_s": 0.74,
+        "comp_tokens": 27
+      },
+      "Mbpp/596": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.48,
+        "comp_tokens": 20
+      },
+      "Mbpp/594": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.68,
+        "comp_tokens": 104
+      },
+      "Mbpp/590": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[0] mismatch: got=((5.0, 0.9272952180016122), (3.0000000000000004+3.9999999999999996j)) exp=((5.0, 0.9272952180016122), (-2+2.4492935982947064e-16j))",
+        "plus_err": "base[0] mismatch: got=((5.0, 0.9272952180016122), (3.0000000000000004+3.9999999999999996j)) exp=((5.0, 0.9272952180016122), (-2+2.4492935982947064e-16j))",
+        "elapsed_s": 2.85,
+        "comp_tokens": 135
+      },
+      "Mbpp/598": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.67,
+        "comp_tokens": 34
+      },
+      "Mbpp/600": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.37,
+        "comp_tokens": 21
+      },
+      "Mbpp/602": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.45,
+        "comp_tokens": 42
+      },
+      "Mbpp/597": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[7] mismatch: got=3 exp=2",
+        "elapsed_s": 2.04,
+        "comp_tokens": 163
+      },
+      "Mbpp/592": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.33,
+        "comp_tokens": 72
+      },
+      "Mbpp/604": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.61,
+        "comp_tokens": 21
+      },
+      "Mbpp/606": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.48,
+        "comp_tokens": 22
+      },
+      "Mbpp/603": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[0] mismatch: got=[1] exp=[1, 2, 3, 5, 7]",
+        "plus_err": "base[0] mismatch: got=[1] exp=[1, 2, 3, 5, 7]",
+        "elapsed_s": 1.48,
+        "comp_tokens": 90
+      },
+      "Mbpp/605": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.22,
+        "comp_tokens": 83
+      },
+      "Mbpp/607": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.91,
+        "comp_tokens": 43
+      },
+      "Mbpp/610": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.77,
+        "comp_tokens": 26
+      },
+      "Mbpp/611": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.68,
+        "comp_tokens": 24
+      },
+      "Mbpp/612": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.72,
+        "comp_tokens": 26
+      },
+      "Mbpp/608": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 2.07,
+        "comp_tokens": 121
+      },
+      "Mbpp/614": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.8,
+        "comp_tokens": 26
+      },
+      "Mbpp/615": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.97,
+        "comp_tokens": 41
+      },
+      "Mbpp/618": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.57,
+        "comp_tokens": 32
+      },
+      "Mbpp/616": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.01,
+        "comp_tokens": 41
+      },
+      "Mbpp/619": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.98,
+        "comp_tokens": 47
+      },
+      "Mbpp/622": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[12] mismatch: got=1.5 exp=0.5",
+        "elapsed_s": 0.98,
+        "comp_tokens": 55
+      },
+      "Mbpp/623": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.49,
+        "comp_tokens": 23
+      },
+      "Mbpp/624": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.41,
+        "comp_tokens": 15
+      },
+      "Mbpp/620": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[23] mismatch: got=3 exp=4",
+        "elapsed_s": 2.22,
+        "comp_tokens": 131
+      },
+      "Mbpp/628": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.61,
+        "comp_tokens": 19
+      },
+      "Mbpp/626": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.12,
+        "comp_tokens": 62
+      },
+      "Mbpp/629": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.83,
+        "comp_tokens": 26
+      },
+      "Mbpp/631": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.95,
+        "comp_tokens": 36
+      },
+      "Mbpp/630": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got=[[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2], [2, 0], [2, 1], [2, 2]] exp=[[0, 0, 0], [0, 0, 1], [0, 0, 2], [0, 1, 0], [0, 1, 1], [0, 1, 2], [0, 2, 0], [0, 2, 1], [0, 2, 2], ",
+        "elapsed_s": 1.28,
+        "comp_tokens": 60
+      },
+      "Mbpp/632": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.0,
+        "comp_tokens": 44
+      },
+      "Mbpp/637": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.74,
+        "comp_tokens": 43
+      },
+      "Mbpp/633": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.65,
+        "comp_tokens": 98
+      },
+      "Mbpp/639": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[1] mismatch: got=17 exp=0",
+        "elapsed_s": 0.56,
+        "comp_tokens": 31
+      },
+      "Mbpp/641": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.49,
+        "comp_tokens": 27
+      },
+      "Mbpp/635": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 2.5,
+        "comp_tokens": 196
+      },
+      "Mbpp/644": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.59,
+        "comp_tokens": 28
+      },
+      "Mbpp/720": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.51,
+        "comp_tokens": 21
+      },
+      "Mbpp/643": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.54,
+        "comp_tokens": 80
+      },
+      "Mbpp/638": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 3.53,
+        "comp_tokens": 219
+      },
+      "Mbpp/722": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.93,
+        "comp_tokens": 50
+      },
+      "Mbpp/723": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.72,
+        "comp_tokens": 33
+      },
+      "Mbpp/724": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.7,
+        "comp_tokens": 27
+      },
+      "Mbpp/725": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.76,
+        "comp_tokens": 27
+      },
+      "Mbpp/726": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.76,
+        "comp_tokens": 29
+      },
+      "Mbpp/728": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.73,
+        "comp_tokens": 28
+      },
+      "Mbpp/721": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 3.2,
+        "comp_tokens": 213
+      },
+      "Mbpp/730": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.82,
+        "comp_tokens": 41
+      },
+      "Mbpp/732": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.53,
+        "comp_tokens": 27
+      },
+      "Mbpp/731": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.79,
+        "comp_tokens": 40
+      },
+      "Mbpp/733": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.37,
+        "comp_tokens": 105
+      },
+      "Mbpp/734": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.62,
+        "comp_tokens": 109
+      },
+      "Mbpp/737": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[1] mismatch: got=False exp=None",
+        "plus_err": "base[1] mismatch: got=False exp=None",
+        "elapsed_s": 0.52,
+        "comp_tokens": 28
+      },
+      "Mbpp/736": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.8,
+        "comp_tokens": 48
+      },
+      "Mbpp/735": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[11] mismatch: got=False exp=0",
+        "elapsed_s": 2.56,
+        "comp_tokens": 167
+      },
+      "Mbpp/740": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.61,
+        "comp_tokens": 40
+      },
+      "Mbpp/741": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.63,
+        "comp_tokens": 23
+      },
+      "Mbpp/742": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[8] mismatch: got=1.2065788115002978e+60 exp=1.206578811500298e+60",
+        "elapsed_s": 1.15,
+        "comp_tokens": 52
+      },
+      "Mbpp/743": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.8,
+        "comp_tokens": 43
+      },
+      "Mbpp/744": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.69,
+        "comp_tokens": 25
+      },
+      "Mbpp/748": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[1] mismatch: got='My Name Is A I And I Am Here To Help You' exp='My Name Is AI And IAm Here To Help You'",
+        "elapsed_s": 0.54,
+        "comp_tokens": 44
+      },
+      "Mbpp/749": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.38,
+        "comp_tokens": 24
+      },
+      "Mbpp/745": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.97,
+        "comp_tokens": 74
+      },
+      "Mbpp/750": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.58,
+        "comp_tokens": 27
+      },
+      "Mbpp/752": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.59,
+        "comp_tokens": 49
+      },
+      "Mbpp/751": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.19,
+        "comp_tokens": 103
+      },
+      "Mbpp/753": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[15] mismatch: got=[] exp=[['Manjeet', 10], ['Akshat', 10, 'Akshat'], ['Akash', 10]]",
+        "elapsed_s": 0.66,
+        "comp_tokens": 35
+      },
+      "Mbpp/754": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.91,
+        "comp_tokens": 58
+      },
+      "Mbpp/757": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.64,
+        "comp_tokens": 65
+      },
+      "Mbpp/755": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.98,
+        "comp_tokens": 72
+      },
+      "Mbpp/758": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.76,
+        "comp_tokens": 50
+      },
+      "Mbpp/759": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[3] mismatch: got=True exp=False",
+        "elapsed_s": 1.02,
+        "comp_tokens": 55
+      },
+      "Mbpp/760": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.55,
+        "comp_tokens": 20
+      },
+      "Mbpp/762": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.59,
+        "comp_tokens": 30
+      },
+      "Mbpp/763": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.74,
+        "comp_tokens": 52
+      },
+      "Mbpp/764": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.45,
+        "comp_tokens": 23
+      },
+      "Mbpp/766": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.61,
+        "comp_tokens": 34
+      },
+      "Mbpp/767": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.79,
+        "comp_tokens": 64
+      },
+      "Mbpp/599": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.71,
+        "comp_tokens": 34
+      },
+      "Mbpp/770": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.6,
+        "comp_tokens": 37
+      },
+      "Mbpp/771": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got=True exp=False",
+        "elapsed_s": 0.85,
+        "comp_tokens": 75
+      },
+      "Mbpp/772": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.51,
+        "comp_tokens": 31
+      },
+      "Mbpp/773": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.71,
+        "comp_tokens": 46
+      },
+      "Mbpp/775": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.79,
+        "comp_tokens": 61
+      },
+      "Mbpp/777": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.61,
+        "comp_tokens": 36
+      },
+      "Mbpp/778": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.59,
+        "comp_tokens": 32
+      },
+      "Mbpp/780": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.96,
+        "comp_tokens": 66
+      },
+      "Mbpp/781": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.88,
+        "comp_tokens": 70
+      },
+      "Mbpp/782": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.22,
+        "comp_tokens": 105
+      },
+      "Mbpp/784": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.25,
+        "comp_tokens": 110
+      },
+      "Mbpp/785": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.56,
+        "comp_tokens": 31
+      },
+      "Mbpp/786": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.53,
+        "comp_tokens": 31
+      },
+      "Mbpp/765": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[1] mismatch: got=8 exp=7",
+        "plus_err": "base[1] mismatch: got=8 exp=7",
+        "elapsed_s": 13.15,
+        "comp_tokens": 994
+      },
+      "Mbpp/787": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[0] mismatch: got=False exp=None",
+        "plus_err": "base[0] mismatch: got=False exp=None",
+        "elapsed_s": 0.83,
+        "comp_tokens": 38
+      },
+      "Mbpp/788": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.62,
+        "comp_tokens": 25
+      },
+      "Mbpp/739": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "timeout",
+        "plus_err": "timeout",
+        "elapsed_s": 2.66,
+        "comp_tokens": 178
+      },
+      "Mbpp/790": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got=True exp=False",
+        "elapsed_s": 0.98,
+        "comp_tokens": 44
+      },
+      "Mbpp/792": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[12] mismatch: got=3 exp=1",
+        "elapsed_s": 0.5,
+        "comp_tokens": 19
+      },
+      "Mbpp/791": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.72,
+        "comp_tokens": 25
+      },
+      "Mbpp/796": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.64,
+        "comp_tokens": 16
+      },
+      "Mbpp/794": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[1] mismatch: got=False exp=None",
+        "plus_err": "base[1] mismatch: got=False exp=None",
+        "elapsed_s": 1.01,
+        "comp_tokens": 34
+      },
+      "Mbpp/798": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.45,
+        "comp_tokens": 15
+      },
+      "Mbpp/793": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.94,
+        "comp_tokens": 108
+      },
+      "Mbpp/797": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.64,
+        "comp_tokens": 99
+      },
+      "Mbpp/799": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.82,
+        "comp_tokens": 39
+      },
+      "Mbpp/800": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[12] mismatch: got='pythonprogram' exp='python\\nprogram'",
+        "elapsed_s": 0.43,
+        "comp_tokens": 18
+      },
+      "Mbpp/804": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.78,
+        "comp_tokens": 26
+      },
+      "Mbpp/803": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.89,
+        "comp_tokens": 42
+      },
+      "Mbpp/801": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 1.09,
+        "comp_tokens": 52
+      },
+      "Mbpp/805": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.8,
+        "comp_tokens": 21
+      },
+      "Mbpp/807": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.92,
+        "comp_tokens": 34
+      },
+      "Mbpp/808": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.63,
+        "comp_tokens": 20
+      },
+      "Mbpp/806": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[4] mismatch: got=1 exp=0",
+        "elapsed_s": 1.49,
+        "comp_tokens": 67
+      },
+      "Mbpp/809": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 0.57,
+        "comp_tokens": 41
+      },
+      "Mbpp/769": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[1] mismatch: got=[2, 3, 4, 5] exp=[2, 3, 4, 5, 6, 7]",
+        "plus_err": "base[1] mismatch: got=[2, 3, 4, 5] exp=[2, 3, 4, 5, 6, 7]",
+        "elapsed_s": 31.5,
+        "comp_tokens": 2155
+      }
+    }
+  },
+  "rescue": {
+    "model": "glm-5.3-flash-verify",
+    "effort": "high",
+    "mbpp_pass": 62,
+    "mbpp_pct": 88.57,
+    "mbpp_plus_pass": 17,
+    "mbpp_plus_pct": 24.29,
+    "wall_s": 842.4,
+    "failed_plus_ids": [
+      "Mbpp/102",
+      "Mbpp/109",
+      "Mbpp/113",
+      "Mbpp/137",
+      "Mbpp/161",
+      "Mbpp/167",
+      "Mbpp/223",
+      "Mbpp/235",
+      "Mbpp/244",
+      "Mbpp/261",
+      "Mbpp/276",
+      "Mbpp/278",
+      "Mbpp/294",
+      "Mbpp/300",
+      "Mbpp/305",
+      "Mbpp/310",
+      "Mbpp/311",
+      "Mbpp/392",
+      "Mbpp/398",
+      "Mbpp/410",
+      "Mbpp/415",
+      "Mbpp/427",
+      "Mbpp/440",
+      "Mbpp/448",
+      "Mbpp/451",
+      "Mbpp/459",
+      "Mbpp/468",
+      "Mbpp/556",
+      "Mbpp/558",
+      "Mbpp/559",
+      "Mbpp/576",
+      "Mbpp/577",
+      "Mbpp/579",
+      "Mbpp/589",
+      "Mbpp/590",
+      "Mbpp/593",
+      "Mbpp/597",
+      "Mbpp/620",
+      "Mbpp/630",
+      "Mbpp/639",
+      "Mbpp/735",
+      "Mbpp/737",
+      "Mbpp/739",
+      "Mbpp/74",
+      "Mbpp/759",
+      "Mbpp/769",
+      "Mbpp/771",
+      "Mbpp/787",
+      "Mbpp/790",
+      "Mbpp/794",
+      "Mbpp/800",
+      "Mbpp/806",
+      "Mbpp/92"
+    ],
+    "tasks": {
+      "Mbpp/74": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[13] mismatch: got=False exp=True",
+        "elapsed_s": 5.24,
+        "comp_tokens": 367
+      },
+      "Mbpp/92": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[11] mismatch: got=False exp=True",
+        "elapsed_s": 9.22,
+        "comp_tokens": 658
+      },
+      "Mbpp/99": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 2.59,
+        "comp_tokens": 156
+      },
+      "Mbpp/102": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got='PythonProgram' exp='___PythonProgram'",
+        "elapsed_s": 3.72,
+        "comp_tokens": 186
+      },
+      "Mbpp/103": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 9.07,
+        "comp_tokens": 589
+      },
+      "Mbpp/109": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[2] mismatch: got=2 exp=1",
+        "elapsed_s": 9.15,
+        "comp_tokens": 622
+      },
+      "Mbpp/113": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got=False exp=None",
+        "elapsed_s": 5.31,
+        "comp_tokens": 374
+      },
+      "Mbpp/123": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 8.76,
+        "comp_tokens": 827
+      },
+      "Mbpp/125": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 7.28,
+        "comp_tokens": 571
+      },
+      "Mbpp/126": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 5.09,
+        "comp_tokens": 316
+      },
+      "Mbpp/137": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got=0.0 exp=inf",
+        "elapsed_s": 5.88,
+        "comp_tokens": 459
+      },
+      "Mbpp/161": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[9] exc: TypeError: unhashable type: 'list'",
+        "elapsed_s": 1.87,
+        "comp_tokens": 121
+      },
+      "Mbpp/167": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[1] mismatch: got=4 exp=2",
+        "elapsed_s": 4.26,
+        "comp_tokens": 291
+      },
+      "Mbpp/223": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[1] exc: IndexError: list index out of range",
+        "elapsed_s": 6.2,
+        "comp_tokens": 422
+      },
+      "Mbpp/235": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[3] mismatch: got=0 exp=False",
+        "elapsed_s": 9.47,
+        "comp_tokens": 598
+      },
+      "Mbpp/244": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[1] exc: TypeError: 'float' object cannot be interpreted as an integer",
+        "elapsed_s": 5.9,
+        "comp_tokens": 377
+      },
+      "Mbpp/261": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[5] mismatch: got=(1, 1, 1, 0) exp=(1.0, 1.0, 1.0, 0.75)",
+        "elapsed_s": 8.5,
+        "comp_tokens": 573
+      },
+      "Mbpp/267": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 7.55,
+        "comp_tokens": 484
+      },
+      "Mbpp/276": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[20] mismatch: got=8.482300164692443e+37 exp=8.482300164692441e+37",
+        "elapsed_s": 2.5,
+        "comp_tokens": 165
+      },
+      "Mbpp/278": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[0] mismatch: got=0 exp=4",
+        "plus_err": "base[0] mismatch: got=0 exp=4",
+        "elapsed_s": 7.56,
+        "comp_tokens": 404
+      },
+      "Mbpp/283": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 3.51,
+        "comp_tokens": 223
+      },
+      "Mbpp/294": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[97] mismatch: got=7.5 exp=False",
+        "elapsed_s": 2.35,
+        "comp_tokens": 161
+      },
+      "Mbpp/300": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[7] mismatch: got=9.054851465610326e+58 exp=9.054851465610324e+58",
+        "elapsed_s": 4.4,
+        "comp_tokens": 295
+      },
+      "Mbpp/305": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[1] mismatch: got=() exp=None",
+        "elapsed_s": 4.26,
+        "comp_tokens": 289
+      },
+      "Mbpp/310": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[10] mismatch: got=('\\n', '\\t') exp=()",
+        "elapsed_s": 11.79,
+        "comp_tokens": 565
+      },
+      "Mbpp/311": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[9] mismatch: got=1 exp=0",
+        "elapsed_s": 14.47,
+        "comp_tokens": 1286
+      },
+      "Mbpp/392": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[14] mismatch: got=True exp=1",
+        "elapsed_s": 15.18,
+        "comp_tokens": 959
+      },
+      "Mbpp/398": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[1] exc: TypeError: bad operand type for abs(): 'list'",
+        "plus_err": "base[1] exc: TypeError: bad operand type for abs(): 'list'",
+        "elapsed_s": 3.35,
+        "comp_tokens": 226
+      },
+      "Mbpp/406": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 7.79,
+        "comp_tokens": 882
+      },
+      "Mbpp/410": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got=2.5 exp=5",
+        "elapsed_s": 2.39,
+        "comp_tokens": 172
+      },
+      "Mbpp/415": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[17] mismatch: got=(4000000, 4000000) exp=(3000000, 4000000)",
+        "elapsed_s": 25.73,
+        "comp_tokens": 3011
+      },
+      "Mbpp/427": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got='026-1-2021' exp='02-1-20216'",
+        "elapsed_s": 2.9,
+        "comp_tokens": 176
+      },
+      "Mbpp/440": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got=(12, 19, 'quickly') exp=(0, 7, 'heavily')",
+        "elapsed_s": 14.14,
+        "comp_tokens": 1918
+      },
+      "Mbpp/448": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got=0 exp=5",
+        "elapsed_s": 11.02,
+        "comp_tokens": 935
+      },
+      "Mbpp/451": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[2] mismatch: got='' exp='\\n\\t'",
+        "elapsed_s": 1.73,
+        "comp_tokens": 90
+      },
+      "Mbpp/459": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[2] mismatch: got='hi%^%!s&a(m)est%i*ng' exp='hisamesting'",
+        "elapsed_s": 5.35,
+        "comp_tokens": 303
+      },
+      "Mbpp/468": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[1] mismatch: got=3 exp=20",
+        "elapsed_s": 114.28,
+        "comp_tokens": 6028
+      },
+      "Mbpp/473": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 9.21,
+        "comp_tokens": 765
+      },
+      "Mbpp/556": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[15] mismatch: got=-4 exp=0",
+        "elapsed_s": 4.8,
+        "comp_tokens": 328
+      },
+      "Mbpp/558": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[1] mismatch: got=14 exp=8",
+        "elapsed_s": 5.24,
+        "comp_tokens": 363
+      },
+      "Mbpp/559": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[1] mismatch: got=-1 exp=0",
+        "elapsed_s": 5.04,
+        "comp_tokens": 322
+      },
+      "Mbpp/564": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 4.36,
+        "comp_tokens": 269
+      },
+      "Mbpp/576": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[1] mismatch: got=True exp=False",
+        "elapsed_s": 20.41,
+        "comp_tokens": 1292
+      },
+      "Mbpp/577": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[3] exc: TypeError: 'float' object cannot be interpreted as an integer",
+        "elapsed_s": 4.97,
+        "comp_tokens": 326
+      },
+      "Mbpp/579": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[2] mismatch: got=(11, 25, 34, 36) exp=(34, 36, 11, 25)",
+        "plus_err": "base[2] mismatch: got=(11, 25, 34, 36) exp=(34, 36, 11, 25)",
+        "elapsed_s": 8.69,
+        "comp_tokens": 557
+      },
+      "Mbpp/589": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] exc: ValueError: math domain error",
+        "elapsed_s": 6.53,
+        "comp_tokens": 322
+      },
+      "Mbpp/590": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[0] mismatch: got=((5.0, 0.9272952180016122), (3.0000000000000004+3.9999999999999996j)) exp=((5.0, 0.9272952180016122), (-2+2.4492935982947064e-16j))",
+        "plus_err": "base[0] mismatch: got=((5.0, 0.9272952180016122), (3.0000000000000004+3.9999999999999996j)) exp=((5.0, 0.9272952180016122), (-2+2.4492935982947064e-16j))",
+        "elapsed_s": 199.42,
+        "comp_tokens": 18609
+      },
+      "Mbpp/593": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got='0.0.0.0' exp='0...'",
+        "elapsed_s": 4.33,
+        "comp_tokens": 278
+      },
+      "Mbpp/597": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[7] mismatch: got=3 exp=2",
+        "elapsed_s": 6.69,
+        "comp_tokens": 458
+      },
+      "Mbpp/603": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 41.74,
+        "comp_tokens": 3123
+      },
+      "Mbpp/620": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[23] mismatch: got=3 exp=4",
+        "elapsed_s": 7.38,
+        "comp_tokens": 494
+      },
+      "Mbpp/622": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 6.68,
+        "comp_tokens": 420
+      },
+      "Mbpp/630": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] exc: ValueError: too many values to unpack (expected 2)",
+        "elapsed_s": 4.13,
+        "comp_tokens": 263
+      },
+      "Mbpp/639": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[1] mismatch: got=17 exp=0",
+        "elapsed_s": 2.17,
+        "comp_tokens": 178
+      },
+      "Mbpp/735": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[11] mismatch: got=False exp=0",
+        "elapsed_s": 13.64,
+        "comp_tokens": 920
+      },
+      "Mbpp/737": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[1] mismatch: got=False exp=None",
+        "plus_err": "base[1] mismatch: got=False exp=None",
+        "elapsed_s": 3.31,
+        "comp_tokens": 220
+      },
+      "Mbpp/739": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[2] mismatch: got=44721359549995793928183473374625524708812367192231 exp=44721359549995794750898931231328928455603737591808",
+        "elapsed_s": 9.86,
+        "comp_tokens": 695
+      },
+      "Mbpp/742": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 29.56,
+        "comp_tokens": 2732
+      },
+      "Mbpp/748": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 4.46,
+        "comp_tokens": 245
+      },
+      "Mbpp/753": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 3.57,
+        "comp_tokens": 181
+      },
+      "Mbpp/759": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[3] mismatch: got=True exp=False",
+        "elapsed_s": 7.15,
+        "comp_tokens": 491
+      },
+      "Mbpp/765": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 14.69,
+        "comp_tokens": 1673
+      },
+      "Mbpp/769": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[1] mismatch: got=[2, 3, 4, 5] exp=[2, 3, 4, 5, 6, 7]",
+        "plus_err": "base[1] mismatch: got=[2, 3, 4, 5] exp=[2, 3, 4, 5, 6, 7]",
+        "elapsed_s": 10.52,
+        "comp_tokens": 724
+      },
+      "Mbpp/771": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got=True exp=False",
+        "elapsed_s": 4.55,
+        "comp_tokens": 310
+      },
+      "Mbpp/787": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[0] mismatch: got=False exp=None",
+        "plus_err": "base[0] mismatch: got=False exp=None",
+        "elapsed_s": 3.89,
+        "comp_tokens": 272
+      },
+      "Mbpp/790": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[0] mismatch: got=True exp=False",
+        "elapsed_s": 3.38,
+        "comp_tokens": 232
+      },
+      "Mbpp/792": {
+        "base_ok": true,
+        "plus_ok": true,
+        "base_err": "",
+        "plus_err": "",
+        "elapsed_s": 2.36,
+        "comp_tokens": 175
+      },
+      "Mbpp/794": {
+        "base_ok": false,
+        "plus_ok": false,
+        "base_err": "base[1] mismatch: got=False exp=None",
+        "plus_err": "base[1] mismatch: got=False exp=None",
+        "elapsed_s": 3.89,
+        "comp_tokens": 277
+      },
+      "Mbpp/800": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[12] mismatch: got='pythonprogram' exp='python\\nprogram'",
+        "elapsed_s": 0.83,
+        "comp_tokens": 64
+      },
+      "Mbpp/806": {
+        "base_ok": true,
+        "plus_ok": false,
+        "base_err": "",
+        "plus_err": "plus[4] mismatch: got=1 exp=0",
+        "elapsed_s": 4.91,
+        "comp_tokens": 256
+      }
+    }
+  },
+  "combined": {
+    "mbpp_pass": 370,
+    "mbpp_pct": 97.88,
+    "mbpp_plus_pass": 325,
+    "mbpp_plus_pct": 85.98,
+    "rescued_plus_count": 17,
+    "rescued_plus_ids": [
+      "Mbpp/103",
+      "Mbpp/123",
+      "Mbpp/125",
+      "Mbpp/126",
+      "Mbpp/267",
+      "Mbpp/283",
+      "Mbpp/406",
+      "Mbpp/473",
+      "Mbpp/564",
+      "Mbpp/603",
+      "Mbpp/622",
+      "Mbpp/742",
+      "Mbpp/748",
+      "Mbpp/753",
+      "Mbpp/765",
+      "Mbpp/792",
+      "Mbpp/99"
+    ]
+  }
+}
